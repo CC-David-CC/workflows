@@ -46,7 +46,22 @@ workflows goal-trace --graph local-review --name reader
 
 Choose any positive step count that fits the graph. Defaults allow 12 forks and 16,384 reserved output tokens. One step is one Qcodex turn. An inspection and a response usually need at least two model requests. The example authorizes at most 15 local requests and 7,680 output tokens plus any base preparation. The host checks the worst case before starting. Text steps permit one request. The deadline defaults to 600 seconds and is capped at 1,700 seconds within the MCP timeout. Helper cleanup can take additional time. Input, reuse and model rates affect CC. No fixed CC price is guaranteed.
 
-The host must start with `--tools` and the caller must request `tools=true` to enable read-only checks. A tool can expose project data to the selected model. The launcher does not change persistent Codex settings. `--allow-pcc` does not preapprove goal delegation. `--no-qcodex` and `--single-agent` omit both delegation tools. The separate `qcodex_task` advisor remains available with its own billing.
+The host must start with `--tools` and the caller must request `tools=true` to enable read-only checks. A tool can expose project data to the selected model. The launcher does not change persistent Codex settings. `--allow-pcc` does not preapprove goal delegation. `--no-qcodex` and `--single-agent` omit both `qcodex_goal` and the separately billed `qcodex_task` advisor.
+
+## Live coding check
+
+On December 26, 2026, the installed OpenAI Codex CLI called `qcodex_goal` once through MCP. Qcodex ran two local steps through its app server and the live WebOS API on `nemochonk-llm-60-gpu`. The exercise used a small Python project with a pagination bug. The host allowed two steps, three model requests per step, 1,536 output tokens per request and 125 seconds.
+
+| Stage | Model requests | Input tokens reused | CC |
+| --- | ---: | ---: | ---: |
+| Prepare shared context | 1 | 0 / 2,471 | 5,208 |
+| Read the implementation and tests | 2 | 5,511 / 6,270 | 7,350 |
+| Run the tests and propose a correction | 2 | 7,052 / 7,921 | 5,010 |
+| Generate a separate isolated replacement | 1 | 2,492 / 2,751 | 3,206 |
+
+The goal itself used four of six allowed requests, cost 12,360 CC and reused 12,563 of 14,191 input tokens (88.53%). Including preparation and the separate replacement brought local usage to 20,774 CC. The OpenAI controller has separate usage. These numbers describe one run.
+
+Qcodex reported two failing cases out of three and returned `done` for the diagnosis. It proposed replacing `total // size + 1` with `(total + size - 1) // size`. Codex independently read the files and verified the arithmetic in memory. The host then checked that the isolated replacement changed only that line. All three tests, 133,380 integer cases and four invalid inputs passed in the verification workspace. The original files stayed unchanged. Replaying the finished goal with inference disabled returned the identical saved report.
 
 ## Explore multiple paths from the same context
 

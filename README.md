@@ -92,15 +92,17 @@ The private HTML file works offline. Select a passage to draft a new fork with e
 
 [Delegate a bounded goal, compare branches and review proposed changes](docs/branches.md)
 
-Run this in the project you want Qcodex to inspect. The launcher configures MCP only for this Codex process.
+Run this in the project you want Qcodex to inspect. The launcher configures MCP only for this Codex process. Choose a fresh graph name for a new assignment.
 
 ```bash
-QCODEX_WORKFLOW_MODEL=nemochonk-llm-60-gpu workflows codex --graph review --single-agent --tools
+QCODEX_WORKFLOW_MODEL=nemochonk-llm-60-gpu workflows codex --graph review --tools
 ```
 
 Try asking Codex to do the following.
 
-> Use the PCC tools to prepare a context about our build. Fork a branch with tools enabled to read README.md and verify its build command. Critique the result in a child, then revise from the base with the findings. Show CC and prefix reuse for each turn.
+> Prepare a PCC context about our build. Give Qcodex a two-step goal with read-only tools to compare README.md with the build scripts. Ask for evidence and a proposed correction. Check the findings yourself before editing anything. Show the stop reason, CC and prefix reuse.
+
+[See a live two-step run with NemoChonk](docs/branches.md#live-coding-check). For graph forks alone, add `--single-agent`. That mode omits both Qcodex delegation tools.
 
 Workflows sends graph inference requests through the local Qcodex app server and the WebOS Responses API. The app server forks the selected Qcodex thread at the saved turn. PCC validates reuse and meters each request. An existing graph keeps its original model. To explore an existing Qcodex conversation, anchor it in Qcodex first, then launch Codex with that graph name.
 
@@ -113,6 +115,7 @@ Workflows sends graph inference requests through the local Qcodex app server and
 | `pcc_status` | Retrieve saved answers, budgets and receipts. |
 | `pcc_resume` | Reconcile a pending turn by its original IDs. |
 | `qcodex_goal` | Delegate up to N steps on the graph model and return evidence, costs and a stop reason. Requires delegation enabled. |
+| `qcodex_task` | Request one separate read-only opinion per graph. Requires delegation enabled. |
 
 With `--tools`, Codex can pass `tools: true` to `pcc_fork`, `pcc_plan` or `qcodex_goal`. A plan applies the setting to every fork. Set `max_requests` alongside `tools` to adjust the default of four model requests per tool-enabled turn. Omitting `tools` keeps a turn text-only. Without the launch flag, the server rejects inspection before starting inference. The separate `--allow-pcc` flag preapproves graph calls. It cannot grant file or shell access by itself.
 

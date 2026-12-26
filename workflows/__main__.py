@@ -26,7 +26,7 @@ def parser():
 
     flags(commands)
     for name, help_text in {
-        "codex": "Launch Codex with native PCC tools and a Qcodex advisor",
+        "codex": "Launch Codex with PCC forks, bounded Qcodex goals and a Qcodex advisor",
         "qcodex": "Launch Qcodex with native PCC tools",
         "goal-trace": "Export numbered goal steps with no prompts or responses",
         "goal": "Run a bounded Qcodex goal and hand back the evidence",
@@ -93,7 +93,7 @@ def parser():
                 cmd.add_argument(
                     "--single-agent",
                     action="store_true",
-                    help="Disable Codex subagents and the optional Qcodex advisor for this launch",
+                    help="Disable Codex subagents, qcodex_goal and qcodex_task for this launch",
                 )
                 cmd.add_argument(
                     "--no-qcodex",
@@ -120,7 +120,9 @@ def parser():
                 cmd.add_argument("--context", required=name == "prepare", help="Shared context for PCC")
         if name in ("codex", "qcodex"):
             cmd.add_argument(
-                "--allow-pcc", action="store_true", help="Preapprove PCC tools for this session"
+                "--allow-pcc",
+                action="store_true",
+                help="Preapprove the six PCC graph tools only. Goal and advisor calls remain separate.",
             )
             cmd.add_argument("args", nargs=argparse.REMAINDER, help="Pass client arguments after --")
         elif name == "run":

@@ -73,6 +73,7 @@ The paired release must include `launcher/workflow_turn.py` and the matching Qco
 ```bash
 CODEX_BIN=$(command -v codex) \
 QCODEX_BIN=/path/to/paired-release/runtime/bin/codex \
+QCODEX_SOURCE=/path/to/paired-release/launcher \
 QCODEX_LAUNCHER_BIN=$(command -v qcodex) \
 WORKFLOWS_TEST_TUI=1 WORKFLOWS_TEST_200=1 scripts/test
 ```
