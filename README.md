@@ -20,6 +20,8 @@ uv sync --locked
 
 Start a fresh Codex session. The optional MCP server starts without calling the model. Tasks can send selected content to your PCC service, consume CC and return results to the driving model. Omit `--tools` during setup for text alone. See [what the tool can read, write and spend](docs/branches.md#ordinary-codex-sessions).
 
+The [long-running job plan](docs/long-running-jobs.md) describes proposed support for unattended repairs, builds and other workflows that return a compact result to Codex.
+
 ## Start in Qcodex
 
 Use Linux or WSL 2 with Python 3.11+, uv and a paired [Qcodex release with workflow support](https://github.com/CC-David-CC/codex/tree/a58f7f5575d8625346ca471badb408fa64697bc6/qcodex). Set up the WebOS account in Qcodex. Run these commands in this checkout.

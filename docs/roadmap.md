@@ -33,6 +33,7 @@ PCC owns the constraint values. Both workers advertise the same policy structure
 
 ## Open work
 
+- [Long-running Qcodex jobs](long-running-jobs.md) cover local execution through verification, recovery after disconnects, adaptive forks and compact results for Astra. The [implementation order](long-running-jobs.md#implementation-order) lists the checks for each milestone.
 - Exercise queue contention, delayed tool responses and interrupted streams across concurrent chats. Graph recovery protects individual requests. It cannot repair a lost provider stream.
 - Keep Linux and WSL release checks aligned with Qcodex. Native Windows packaging and file locking still need a Windows implementation and tests.
 
