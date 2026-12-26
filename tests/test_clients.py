@@ -141,7 +141,7 @@ class ClientTests(unittest.TestCase):
 
 
 @contextmanager
-def responses(calls):
+def responses(calls, *, provider_name="Offline", model="fixture"):
     """Drive installed clients with scripted Responses events on a private loopback port."""
     requests = []
 
@@ -199,12 +199,14 @@ def responses(calls):
                     "-c",
                     'model_provider="offline"',
                     "-c",
-                    'model_providers.offline={name="Offline",base_url="'
+                    "model_providers.offline={name="
+                    + json.dumps(provider_name)
+                    + ',base_url="'
                     + url
                     + '",wire_api="responses",requires_openai_auth=false,'
                     "request_max_retries=0,stream_max_retries=0}",
                     "-m",
-                    "fixture",
+                    model,
                 ],
             )
         finally:

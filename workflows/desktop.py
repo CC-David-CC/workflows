@@ -9,8 +9,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Compatibility pins for the two tested launcher layouts, not update channels.
+# Compatibility pins for tested launcher layouts.
 LAUNCHERS = {
+    "d47b628e242ed5b94270ac827f3082de5ec4cfa207866d8f509193bddc260bd9",  # catalog-receipts
     "d3279d75850676266b8bfd1f14d3a9b0997908e8e9567cf296d74abf18a0eeba",  # three-gpu-context
     "65e6877ff3d8d37daa8e6fa7da95c66a5c0e994ba4fb7d02a5173e7530c63ecc",  # notebook-mcp
 }

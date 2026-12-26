@@ -13,6 +13,7 @@ from pathlib import Path
 from branchwrite.client_setup import connection_path, key_for_connection, read_connection
 from branchwrite.cow_client import BranchHead, CowClient, OperationIndeterminate, OperationJournal
 from branchwrite.cow_fork import dispatch_fork, fork_call
+from branchwrite.image_policy import ImageBudget
 from branchwrite.kernel import CallSpec, FrameKernel, ResultContract
 from branchwrite.model_dispatch import ModelAdapter, admit_model, step_model
 from branchwrite.records import Artifact, RuntimeLog, decode, encode
@@ -44,12 +45,16 @@ def check_name(name):
         raise WorkflowError("Use 1–48 letters, digits, underscores or hyphens, starting with a letter.")
 
 
-def image_ids(images):
-    if len(images) > 8 or any(
-        type(im) is not bytes or not 0 < len(im) <= 16 * 1024**2 for im in images
-    ):
-        raise WorkflowError("Each request accepts up to eight PNG or JPEG files of up to 16 MiB each.")
-    return [hashlib.sha256(im).hexdigest() for im in images]
+def image_ids(images, policy):
+    budget = ImageBudget(policy)
+    result = []
+    for image in images:
+        try:
+            budget.add(image)
+        except ValueError as exc:
+            raise WorkflowError(str(exc)) from exc
+        result.append(hashlib.sha256(image).hexdigest())
+    return result
 
 
 def image_parts(images, text):
@@ -93,6 +98,7 @@ def check_service(client, profile):
         "service": "context-cow",
         **profile,
         "scheduling": report.get("scheduling"),
+        "image_policy": client.image_policy,
         "features": {
             k: report["features"][k]
             for k in ("images", "physical_prefix_sharing", "native_residency", "pause_resume")
@@ -161,15 +167,26 @@ class Run:
             raise WorkflowError("Only completed results can be used as sources.")
         return self.kernel.slot_value(item["parent"], item["parent_epoch"], item["slot"])
 
+    def image_policy(self):
+        # Reuse BranchWrite's validated response while planning the gallery.
+        # prepare and fork refresh capabilities before issuing new work.
+        if self.client.image_policy is None:
+            check_service(self.client, self.profile)
+        return self.client.image_policy
+
     def upload(self, namespace, images, ids):
+        verified = set()
         for image, expected in zip(images, ids, strict=True):
+            if expected in verified:
+                continue
             uploaded = self.client.upload_image(namespace, image)
             if uploaded.image_id != expected:
                 raise WorkflowError("Image upload digest changed.")
+            verified.add(expected)
 
     def prepare(self, context, images=()):
         check_text(context)
-        ids = image_ids(images)
+        ids = image_ids(images, self.image_policy() if images else None)
         root_input = {"context": context, "image_ids": ids}
         k = self.kernel
         if not k.frames():
@@ -281,7 +298,7 @@ class Run:
             raise WorkflowError("Invalid output allowance for the configured request size.")
         head = self.parent(source)
         content = with_evidence(self, prompt, source, evidence)
-        ids = image_ids(images)
+        ids = image_ids(images, self.image_policy() if images else None)
         request = {
             "source": source,
             "head": asdict(head),
@@ -312,10 +329,10 @@ class Run:
         if images:
             if not service["features"].get("images", {}).get("enabled"):
                 raise WorkflowError("The selected PCC service does not support image input.")
-            # Text preflight excludes visual rows. Budget for a full grid plus markers.
-            # PCC checks actual final dimensions and capacity before execution.
-            if check["available_output_tokens"] < max_tokens + (4096 + 2) * len(ids):
-                raise WorkflowError("Insufficient space for full image grids. Try a smaller batch.")
+            # Each placement needs at least one position. PCC checks the real
+            # grids, separators and remaining output before committing the fork.
+            if check["available_output_tokens"] < max_tokens + len(ids):
+                raise WorkflowError("No room for the images and requested output.")
             self.upload(self.client.image_namespace(head), images, ids)
         slot = f"slot-{len(self.jobs)}"
         job = "job-" + name

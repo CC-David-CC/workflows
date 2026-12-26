@@ -2,7 +2,7 @@
 # Native PCC service and BranchWrite client, deterministic CPU inference.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-revision=0c87f776177348345c08faff9c840d56bd05702c
+revision=cb9ab527c77c1c3c6573d606e6cce05dcd8f8267
 if [[ -z ${PCC_ROOT:-} ]]; then
     PCC_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/workflows/pcc-$revision"
     if [[ ! -d "$PCC_ROOT/.git" ]]; then

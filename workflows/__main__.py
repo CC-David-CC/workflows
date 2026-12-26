@@ -27,15 +27,28 @@ def parser():
         "run": "Execute a JSON plan directly on PCC",
         "prepare": "Create one shared PCC context with optional images",
         "fork": "Continue a node or bring selected evidence back to an earlier point",
-        "gallery": "Explore many images in native groups of up to eight",
+        "gallery": "Review images in groups within the image budget",
         "graph": "Browse saved context and evidence links offline",
         "serve": "Serve tools over MCP stdio",
         "status": "Inspect local receipts, optionally by fork name",
         "resume": "Recover a named pending operation",
         "probe": "Run one S³ development exercise on PCC",
+        "check-models": "Check the active Qcodex catalog against the PCC image policy",
         "doctor": "Check the configured PCC service without inference",
     }.items():
         cmd = commands.add_parser(name, help=help_text, allow_abbrev=False)
+        if name == "check-models":
+            cmd.add_argument(
+                "--catalog", type=Path, help="Read a qcodex models --json or /v1/models file"
+            )
+            cmd.add_argument(
+                "--worker-report",
+                action="append",
+                nargs=2,
+                metavar=("MODEL_ID", "FILE"),
+                help="Compare an independent worker health or PCC capabilities report (repeatable)",
+            )
+            continue
         if name == "doctor":
             continue
         cmd.add_argument(
@@ -67,7 +80,7 @@ def parser():
                 type=Path,
                 action="append",
                 default=[],
-                help="Explicit local PNG or JPEG in the shared context. Repeat up to eight times.",
+                help="Explicit local PNG or JPEG in the shared context. Repeat within the image budget.",
             )
             if name not in ("run", "fork"):
                 cmd.add_argument("--context", required=name == "prepare", help="Shared context for PCC")
@@ -84,7 +97,7 @@ def parser():
             cmd.add_argument("--question", required=True, help="Question for each group")
             cmd.add_argument("--from", dest="source", default="base")
             cmd.add_argument("--prefix", default="images")
-            cmd.add_argument("--batch-size", type=int, default=8)
+            cmd.add_argument("--batch-size", type=int, help="Optional maximum group size")
             cmd.add_argument("--max-tokens", type=int, default=512)
             cmd.add_argument(
                 "--chain", action="store_true", help="Keep previous images in the next group's context"
@@ -119,6 +132,10 @@ def new_state():
 
 def run(args):
     cmd = args.command
+    if cmd == "check-models":
+        from .vision import check_models
+
+        return check_models(args.catalog, args.worker_report or ())
     if cmd == "doctor":
         with tempfile.TemporaryDirectory() as temp:
             return check_service(*connect(Path(temp)))
@@ -161,17 +178,18 @@ def run(args):
         if args.context is not None or args.image:
             with open_run(state, limits) as session:
                 session.prepare(
-                    args.context or "Review the attached reference images.", originals(args.image)
+                    args.context or "Review the attached reference images.",
+                    originals(args.image, session),
                 )
         tail = args.args[1:] if args.args[:1] == ["--"] else args.args
         return launch(cmd, tail, state, limits, allow_pcc=args.allow_pcc, **options)
     with open_run(state, limits) as session:
         if cmd == "run":
             return Plan.model_validate_json(args.plan.read_bytes()).execute(
-                session, originals(args.image)
+                session, originals(args.image, session)
             )
         if cmd == "prepare":
-            return session.prepare(args.context, originals(args.image))
+            return session.prepare(args.context, originals(args.image, session))
         if cmd == "fork":
             return session.fork(
                 args.name,
@@ -179,7 +197,7 @@ def run(args):
                 args.source,
                 args.max_tokens,
                 selected(args.evidence, args.quote),
-                images=originals(args.image),
+                images=originals(args.image, session),
             )
         if cmd == "gallery":
             return gallery(

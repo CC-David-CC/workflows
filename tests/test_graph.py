@@ -65,7 +65,7 @@ class GraphTests(unittest.TestCase):
         images = [png(1), png(2)]
         with open_run(self.state, Limits()) as run:
             with self.assertRaises(WorkflowError):
-                run.prepare("CAD", images * 5)
+                run.prepare("CAD", [b"invalid image"])
             base = run.prepare("CAD", images)
             self.assertEqual(len(base["image_ids"]), 2)
             self.assertEqual(len(encoder.calls), 2)
@@ -79,13 +79,24 @@ class GraphTests(unittest.TestCase):
                 run.prepare("CAD", images[::-1])
             self.assertEqual(len(encoder.calls), 2)
 
+    def test_default_gallery_fits_more_than_eight_in_one_request(self):
+        encoder = self.enterContext(vision_peer(self.root))
+        paths = [self.root / f"{i}.png" for i in range(17)]
+        for i, path in enumerate(paths):
+            path.write_bytes(png(i))
+        with open_run(self.state, Limits()) as run:
+            result = gallery(run, paths, "Which view?", context="Test")
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual([len(row["image_ids"]) for row in result["groups"]], [17])
+            self.assertEqual(len(encoder.calls), 17)
+
     def test_nine_images_and_followup_on_the_combined_prefix(self):
         encoder = self.enterContext(vision_peer(self.root))
         paths = [self.root / f"{i}.png" for i in range(9)]
         for i, path in enumerate(paths):
             path.write_bytes(png(i))
         with open_run(self.state, Limits()) as run:
-            result = gallery(run, paths, "Which view?", context="CAD review", chain=True)
+            result = gallery(run, paths, "Which view?", context="CAD review", batch_size=8, chain=True)
             self.assertEqual(result["status"], "complete")
             self.assertEqual([len(g["image_ids"]) for g in result["groups"]], [8, 1])
             self.assertEqual(len(encoder.calls), 9)
@@ -93,12 +104,13 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(two["source_snapshot"], one["head"]["tip"])
             run.fork("check", "Consider these views", "images-2", max_tokens=8)
             self.assertEqual(
-                gallery(run, paths, "Which view?", context="CAD review", chain=True), result
+                gallery(run, paths, "Which view?", context="CAD review", batch_size=8, chain=True),
+                result,
             )
             self.assertEqual(len(encoder.calls), 9)
             paths[-1].write_bytes(png(33))
             with self.assertRaises(WorkflowError):
-                gallery(run, paths, "Which view?", context="CAD review", chain=True)
+                gallery(run, paths, "Which view?", context="CAD review", batch_size=8, chain=True)
 
     def test_take_only_selected_passages_back_to_an_earlier_snapshot(self):
         from serve.test_cow_presentation_flow import ByteTokenizer
@@ -150,7 +162,7 @@ class GraphTests(unittest.TestCase):
         for i, path in enumerate(paths):
             path.write_bytes(png(i))
         with open_run(self.state, Limits(branches=28)) as run:
-            records = gallery(run, paths, "Count.", context="Shared", chain=True)
+            records = gallery(run, paths, "Count.", context="Shared", batch_size=8, chain=True)
             self.assertEqual(records["status"], "complete")
             self.assertEqual(len(records["groups"]), 25)
             for source in ("images-25", "images-2"):

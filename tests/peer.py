@@ -146,7 +146,8 @@ def vision_peer(folder):
             resume_contract="identical-mixed-native-operators-v1",
             generated_operator="normal-verifier-decode",
             native_request_protocol="consumed-greedy-ack-v1",
-            prefill_chunk=2048,
+            # MixedCPUBackend records each prefill as one chunk, up to capacity.
+            prefill_chunk=65536,
             embedding_width=4,
             capacity=65536,
             eos_tokens=[257],

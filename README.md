@@ -16,6 +16,18 @@ python examples/preview.py preview.html
 
 Open `preview.html` in a browser. The answers are illustrative. Select a sentence in **deep-dive**, click **Keep selected text**, then repeat with another sentence. Choose **diagnosis** as the context parent and type a question. **Copy request** copies the arguments for `pcc_fork`. This page works offline and never runs inference.
 
+## Choose a connection
+
+For ordinary Qcodex chat, use `qcodex` and ask a side question with `/btw`. The local model can reuse a matching PCC prefix on its worker. A completed turn can show CC and token reuse even without an active goal. Run `workflows check-models` to compare the Qcodex catalog's image policies without spending inference credits.
+
+For named branches, exact excerpts and durable evidence links use the native graph below. Both agent clients can explore it. A tool call reaches the configured PCC service. OpenAI continues to serve the main Codex conversation.
+
+| Component | Integration branch | Tested source |
+| --- | --- | --- |
+| PCC owns image limits, inference and checkpoint state | [qwen4/4k-image-default](https://github.com/CC-David-CC/Private_Context_COW/tree/qwen4/4k-image-default) | [cb9ab52](https://github.com/CC-David-CC/Private_Context_COW/commit/cb9ab527c77c1c3c6573d606e6cce05dcd8f8267) |
+| BranchWrite reads PCC limits and handles forks and receipts | [workflows/image-budgets](https://github.com/CC-David-CC/BranchWrite/tree/workflows/image-budgets) | [646be7f](https://github.com/CC-David-CC/BranchWrite/commit/646be7f2e193193c46cb225bba3a959eabdc8ad4) |
+| Qcodex uses the worker catalog for side turns and usage | [workflows/catalog-receipts](https://github.com/CC-David-CC/codex/tree/workflows/catalog-receipts) | [fd65a41](https://github.com/CC-David-CC/codex/commit/fd65a4163e002c6c32f51286883cfe5c9e611b47) |
+
 ## Connect and launch
 
 Workflows uses the same authenticated native `/cow` service as BranchWrite. If BranchWrite is already configured, go straight to `workflows doctor`. Otherwise run `branchwrite connect --save-api` and enter the server origin and key at the prompts. For temporary credentials use `branchwrite connect` with `BW_COW_API_KEY` in the environment. `BW_COW_CONNECTION` selects a different connection file.
@@ -105,6 +117,6 @@ The optional advisor runs in a temporary directory with shell and subagents disa
 
 ## Images, operations and verification
 
-* [Image groups and the Qwen4 4,096-token default](docs/images.md) cover many screenshots and shared image contexts.
+* The [image guide](docs/images.md) covers Qwen4 and NemoChonk, gallery grouping and independent worker checks.
 * [Operations](docs/operations.md) covers limits, interrupted turns, usage, client updates and verification.
 * [Integration boundaries and next checks](docs/roadmap.md) separate the agent, workflow, serving and scoring responsibilities.

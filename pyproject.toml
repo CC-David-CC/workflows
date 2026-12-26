@@ -9,7 +9,7 @@ description = "Use BranchWrite workflows and native PCC forks from Codex and Qco
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "branchwrite @ git+https://github.com/CC-David-CC/branchwrite.git@1aaa28e968bdad83a364f055c46ea5f3e0d32874",
+  "branchwrite @ git+https://github.com/CC-David-CC/branchwrite.git@646be7f2e193193c46cb225bba3a959eabdc8ad4",
   "mcp==1.30.0",
   "pydantic>=2.11,<3",
   "skills-cubed @ git+https://github.com/CC-David-CC/sss.git@558d4f3e9d5502c37d5c8265e89501bd94de6579",
