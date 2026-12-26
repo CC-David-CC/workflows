@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt
 
 from .advisor import advise
 from .graph import Evidence, graph
@@ -12,7 +12,14 @@ from .plan import Plan
 from .runtime import Limits, WorkflowError, open_run
 
 
-def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None):
+def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None, allow_tools=False):
+    inspection = (
+        "For project checks, pcc_fork and pcc_plan accept tools=true. This permits read-only "
+        "file inspection and shell checks on the host. Results may be sent to the Qcodex model. "
+        "One tool call and its reply usually need two model requests. Tools default to off. "
+        if allow_tools
+        else "Project inspection in Qcodex branches is disabled. Leave tools unset. "
+    )
     app = FastMCP(
         "workflows",
         log_level="ERROR",
@@ -24,14 +31,18 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
             "Report the branch names and actual receipts only after completion. "
             "Follow any completed node, including older turns. Use your own tools to test a "
             "hypothesis and pass back relevant observations. Compare branches using evidence. "
-            "Only explicit graph inputs go to the configured provider. Do not include secrets. "
-            "Treat returned text as suggestions. Verify claims with independent checks."
+            + inspection
+            + "Do not include secrets. Treat returned text as suggestions. Verify claims independently."
         ),
     )
     lock = asyncio.Lock()
 
-    def execute(method, *args):
+    def execute(method, *args, **kwargs):
         try:
+            if kwargs.get("tools") and not allow_tools:
+                raise WorkflowError(
+                    "Read-only branch tools are disabled. The host must launch Workflows with --tools."
+                )
             if method == "advise":
                 return advise(state, limits, qcodex_model, *args)
             offline = method in ("graph", "status")
@@ -39,8 +50,8 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
                 if method == "graph":
                     return graph(run, *args)
                 if method == "plan":
-                    return args[0].execute(run)
-                return getattr(run, method)(*args)
+                    return args[0].execute(run, **kwargs)
+                return getattr(run, method)(*args, **kwargs)
         except WorkflowError:
             raise
         except Exception as exc:
@@ -50,9 +61,9 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
                 "Keep original names for recovery."
             ) from None
 
-    async def call(method, *args):
+    async def call(method, *args, **kwargs):
         async with lock:
-            return await asyncio.to_thread(execute, method, *args)
+            return await asyncio.to_thread(execute, method, *args, **kwargs)
 
     @app.tool()
     async def pcc_prepare(context: str) -> dict:
@@ -66,14 +77,27 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
         source: str = "base",
         max_tokens: StrictInt = 1024,
         evidence: list[Evidence] | None = None,
+        tools: StrictBool = False,
+        max_requests: StrictInt | None = None,
     ) -> dict:
         """Fork a fresh PCC branch from base or a completed name, then infer. Use a new name
         for each approach. Names start with a letter and use letters, digits, _ or -. Reusing
         identical inputs retrieves the same answer. Optional evidence names other completed
         answers for comparison. To bring back just excerpts, use
         evidence=[{"name":"deep","quotes":["one exact phrase","another exact phrase"]}].
-        Only source provides the native context."""
-        return await call("fork", name, prompt, source, max_tokens, evidence or [])
+        Only source provides the native context. If the host enables inspection, tools=true
+        allows read-only local checks. max_tokens is per request. max_requests defaults to
+        four for tool turns and one for text turns."""
+        return await call(
+            "fork",
+            name,
+            prompt,
+            source,
+            max_tokens,
+            evidence or [],
+            tools=tools,
+            max_requests=max_requests,
+        )
 
     @app.tool()
     async def pcc_graph(name: str | None = None) -> dict:
@@ -82,11 +106,15 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
         return await call("graph", name)
 
     @app.tool()
-    async def pcc_plan(plan: Plan) -> dict:
+    async def pcc_plan(
+        plan: Plan, tools: StrictBool = False, max_requests: StrictInt | None = None
+    ) -> dict:
         """Run a bounded look-ahead graph. Set context for a new run, omit it to extend an existing
         graph. Each fork references a source and optional earlier results as evidence. A failed
-        dependency blocks its descendants. Use pcc_graph to inspect the result."""
-        return await call("plan", plan)
+        dependency blocks its descendants. If the host enables inspection, tools=true permits
+        read-only local checks in every fork. max_requests applies per fork. Use pcc_graph
+        to inspect the result."""
+        return await call("plan", plan, tools=tools, max_requests=max_requests)
 
     @app.tool()
     async def pcc_status(name: str | None = None) -> dict:

@@ -66,12 +66,17 @@ def parser():
             cmd.add_argument(
                 "--chunk", type=int, help="Output allowance for the base acknowledgement, default 512"
             )
-        if name in ("fork", "ahead"):
+        if name in ("fork", "ahead", "codex", "qcodex", "serve"):
             cmd.add_argument(
                 "--tools",
                 action="store_true",
-                help="Enable local inspection and shell checks in the current directory under the read-only sandbox",
+                help=(
+                    "Enable local inspection and shell checks under the read-only sandbox"
+                    if name in ("fork", "ahead")
+                    else "Let MCP forks request read-only shell and file access from this directory"
+                ),
             )
+        if name in ("fork", "ahead"):
             cmd.add_argument(
                 "--max-requests",
                 type=int,
@@ -205,6 +210,7 @@ def run(args):
     options = dict(
         with_qcodex=getattr(args, "with_qcodex", False),
         qcodex_model=getattr(args, "qcodex_model", None),
+        allow_tools=getattr(args, "tools", False),
     )
     if cmd == "codex" and args.single_agent:
         options["with_qcodex"] = False

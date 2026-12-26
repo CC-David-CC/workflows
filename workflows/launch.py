@@ -31,6 +31,7 @@ def client_args(
     with_qcodex=None,
     qcodex_model=None,
     allow_pcc=False,
+    allow_tools=False,
 ):
     if with_qcodex is None:
         with_qcodex = client == "codex"
@@ -60,6 +61,12 @@ def client_args(
         mcp_args.append("--with-qcodex")
         if qcodex_model:
             mcp_args.extend(["--qcodex-model", qcodex_model])
+    # The launching user chooses the working directory. A tool call cannot
+    # select another directory or turn on inspection for a text-only server.
+    workspace = ""
+    if allow_tools:
+        mcp_args.append("--tools")
+        workspace = ",cwd=" + json.dumps(str(Path.cwd()), ensure_ascii=False)
     # Environment names only. No key in command arguments or persisted TOML.
     approvals = ""
     if allow_pcc:
@@ -70,6 +77,7 @@ def client_args(
         + json.dumps(sys.executable, ensure_ascii=False)
         + ",args="
         + json.dumps(mcp_args, ensure_ascii=False)
+        + workspace
         + ',env_vars=["XDG_CONFIG_HOME","XDG_DATA_HOME","QCODEX_WORKFLOW_MODEL","QCODEX_LAUNCHER_BIN"]'
         + ",startup_timeout_sec=30,tool_timeout_sec=1800,required=true"
         + approvals

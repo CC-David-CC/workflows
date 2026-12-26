@@ -54,7 +54,7 @@ To start a separate graph with a curated context, use `/btw --on pcc --base FACT
 
 Qcodex forks a saved thread locally and sends the request to the WebOS Responses API. PCC checks the prefix and reports actual cache hits. The paired runtime preserves the parent turn's tool definitions and reasoning effort on both text and inspection branches. Launch the updated Qcodex pair and complete a fresh turn before anchoring a new graph. Older turns can lack the recorded definitions.
 
-Only an explicit `--tools` enables inspection. Local tools run under the read-only sandbox. Commands and file contents may reach your model. Each new branch defaults to text again. The host controls this permission in the chat or CLI. MCP callers cannot enable it. Use a fresh name to inspect files again after a change.
+Only an explicit `--tools` enables inspection. Local tools run under the read-only sandbox. Commands and file contents may reach your model. Each new branch defaults to text again. For MCP, the host must first permit inspection at launch. Use a fresh name to inspect files again after a change.
 
 For the same workflow in a shell, start from a freshly anchored graph called `design`. See [live examples](docs/roadmap.md#live-prefix-check) for measured reuse.
 
@@ -90,11 +90,30 @@ The private HTML file works offline. Select a passage to draft a new fork with e
 
 ## Drive local inference from OpenAI Codex
 
+Run this in the project you want Qcodex to inspect. The launcher configures MCP only for this Codex process.
+
 ```bash
-workflows codex --graph design --single-agent
+QCODEX_WORKFLOW_MODEL=nemochonk-llm-60-gpu workflows codex --graph review --single-agent --tools
 ```
 
-This exposes six MCP tools to one Codex agent. `pcc_prepare` creates a base, `pcc_fork` takes a step, `pcc_plan` runs a sequence, `pcc_graph` shows connections, `pcc_status` reads saved answers and `pcc_resume` reconciles pending turns. Here `--single-agent` turns off Codex subagents and the additional advisor for this launch. Qcodex still executes local model requests. Use `--no-qcodex` to disable only the advisor. With neither flag, Codex can request one read-only `qcodex_task` per graph. `workflows serve --graph design` exposes the six tools over stdio.
+Try asking Codex to do the following.
+
+> Use the PCC tools to prepare a context about our build. Fork a branch with tools enabled to read README.md and verify its build command. Critique the result in a child, then revise from the base with the findings. Show CC and prefix reuse for each turn.
+
+Workflows sends graph inference requests through the local Qcodex app server and the WebOS Responses API. The app server forks the selected Qcodex thread at the saved turn. PCC validates reuse and meters each request. An existing graph keeps its original model. To explore an existing Qcodex conversation, anchor it in Qcodex first, then launch Codex with that graph name.
+
+| MCP tool | What Codex can do |
+| --- | --- |
+| `pcc_prepare` | Prepare a shared context once on an empty graph. |
+| `pcc_fork` | Continue from a saved context and bring in full answers or exact quotes from other branches. |
+| `pcc_plan` | Run a sequence of forks such as proposal, critique and revision. |
+| `pcc_graph` | Browse the context and evidence links. |
+| `pcc_status` | Retrieve saved answers, budgets and receipts. |
+| `pcc_resume` | Reconcile a pending turn by its original IDs. |
+
+With `--tools`, Codex can pass `tools: true` to `pcc_fork` or `pcc_plan`. A plan applies the setting to every fork. Set `max_requests` alongside `tools` to adjust the default of four model requests per tool-enabled turn. Omitting `tools` keeps a turn text-only. Without the launch flag, the server rejects inspection before starting inference. The separate `--allow-pcc` flag preapproves graph calls. It cannot grant file or shell access by itself.
+
+`--single-agent` keeps one Codex agent in control and disables the optional Qcodex advisor. Omit it for a separate `qcodex_task` tool that runs one read-only `qcodex exec` analysis per graph. That advisor can consult saved graph answers and request text forks. Its own usage is separate from graph receipts. Use `--qcodex-model` for the advisor model or `--no-qcodex` to disable only the advisor. For another MCP host, run `workflows serve --graph review` over stdio and add `--tools` for inspection or `--with-qcodex` for the advisor.
 
 OpenAI Codex retains its own provider. Only Qcodex model calls use PCC. Tool results can become part of the driving agent's conversation. Open a graph only with clients that may read its contents, especially after anchoring a private chat. File attachments, saving a local chat answer and selecting a chat anchor are host actions.
 

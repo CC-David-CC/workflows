@@ -36,10 +36,24 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(config["tools"]), 6)
         self.assertNotIn("qcodex_task", config["tools"])
         self.assertNotIn("--with-qcodex", config["args"])
+        self.assertNotIn("--tools", config["args"])
+        self.assertNotIn("cwd", config)
         self.assertNotIn("env", config)
         self.assertIn("QCODEX_LAUNCHER_BIN", config["env_vars"])
         self.assertIn('/tmp/"example folder"', config["args"])
         self.assertNotIn("approval_mode", str(client_args("codex", [], Path("/state"), Limits())))
+
+    def test_read_only_mcp_access_is_separate_from_tool_approvals(self):
+        def config(**kwargs):
+            cmd = client_args("codex", [], Path("/state"), Limits(), **kwargs)
+            return tomllib.loads(cmd[cmd.index("-c") + 1])["mcp_servers"]["workflows"]
+
+        self.assertNotIn("--tools", config(allow_pcc=True)["args"])
+        enabled = config(allow_tools=True, with_qcodex=False)
+        self.assertEqual(enabled["cwd"], str(Path.cwd()))
+        self.assertIn("--tools", enabled["args"])
+        self.assertNotIn("--with-qcodex", enabled["args"])
+        self.assertNotIn("tools", enabled)
 
     def test_mcp_stdio(self):
         async def requests(state):
@@ -56,6 +70,15 @@ class ClientTests(unittest.TestCase):
                     names,
                     {"pcc_prepare", "pcc_fork", "pcc_plan", "pcc_status", "pcc_resume", "pcc_graph"},
                 )
+                fork = {"name": "denied", "prompt": "Read fixture"}
+                for method, args in [
+                    ("pcc_fork", fork),
+                    ("pcc_plan", {"plan": {"context": "Unauthorised", "forks": [fork]}}),
+                ]:
+                    denied = await session.call_tool(method, {**args, "tools": True})
+                    self.assertTrue(denied.isError)
+                    self.assertIn("--tools", denied.content[0].text)
+                self.assertFalse(trace.rows)
                 response = await session.call_tool(
                     "pcc_plan",
                     {
@@ -99,6 +122,44 @@ class ClientTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, peer(Path(d)) as trace:
             asyncio.run(requests(str(Path(d) / "state")))
             self.assertEqual(len(trace), 2)
+
+    def test_mcp_inspection_uses_launch_directory_and_returns_to_text(self):
+        async def requests(project, state):
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-I", "-m", "workflows", "serve", "--state", str(state), "--tools"],
+                cwd=project,
+                env={k: os.environ[k] for k in ("QCODEX_LAUNCHER_BIN", "QCODEX_WORKFLOW_MODEL")},
+            )
+            async with stdio_client(params) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+
+                async def invoke(method, **args):
+                    reply = await session.call_tool(method, args)
+                    self.assertFalse(reply.isError, reply.content)
+                    return json.loads(reply.content[0].text)
+
+                await invoke("pcc_prepare", context="Test")
+                ask = dict(name="inspect", prompt="Read fixture", tools=True, max_requests=2)
+                response = await invoke("pcc_fork", **ask)
+                self.assertEqual(response["text"], "TARRAGON")
+                self.assertEqual(response["usage"]["requests"], 2)
+                self.assertEqual(response["usage"]["tool_events"][0]["status"], "completed")
+                self.assertEqual(await invoke("pcc_fork", **ask), response)
+                plan = {"forks": [{"name": "check", "source": "inspect", "prompt": "Read fixture"}]}
+                checked = await invoke("pcc_plan", plan=plan, tools=True, max_requests=2)
+                self.assertEqual(checked["forks"][0]["text"], "TARRAGON")
+                result = await invoke("pcc_fork", name="back", prompt="Compare", evidence=["check"])
+                self.assertEqual(result["usage"]["requests"], 1)
+                self.assertFalse(result["usage"]["tool_events"])
+                self.assertEqual((await invoke("pcc_status"))["reserved_tokens"], 5632)
+
+        with tempfile.TemporaryDirectory() as d, peer(Path(d)) as trace:
+            project = Path(d) / "project"
+            project.mkdir()
+            (project / "fixture.txt").write_text("TARRAGON")
+            asyncio.run(requests(project, Path(d) / "state"))
+            self.assertEqual(len(trace), 3)
 
     def test_usage_requires_a_terminal_answer(self):
         answer = dict(
