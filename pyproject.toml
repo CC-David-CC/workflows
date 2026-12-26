@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cc-workflows"
-version = "0.1.0"
-description = "Use BranchWrite workflows and native PCC forks from Codex and Qcodex"
+version = "0.2.0"
+description = "Explore PCC-backed Qcodex threads and evidence from Codex or Qcodex"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "branchwrite @ git+https://github.com/CC-David-CC/branchwrite.git@646be7f2e193193c46cb225bba3a959eabdc8ad4",
+  "pillow>=12.2",
   "mcp==1.30.0",
   "pydantic>=2.11,<3",
   "skills-cubed @ git+https://github.com/CC-David-CC/sss.git@558d4f3e9d5502c37d5c8265e89501bd94de6579",
@@ -24,8 +24,6 @@ packages = ["workflows"]
 
 [dependency-groups]
 dev = [
-    "jinja2>=3.1.6",
-    "regex>=2026.12.25",
     "ruff>=0.17.8",
 ]
 

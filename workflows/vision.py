@@ -5,10 +5,36 @@ import os
 import subprocess
 from pathlib import Path
 
-from branchwrite.image_policy import advertised
-
 from .release import selected_launcher
 from .runtime import WorkflowError
+
+
+def advertised(report):
+    policy = report["limits"].get("image_policy")
+    if policy is None:
+        return None
+    required = (
+        "max_image_bytes",
+        "max_request_bytes",
+        "max_image_pixels",
+        "max_request_pixels",
+        "max_decoded_bytes",
+        "max_tokens_per_image",
+    )
+    if (
+        not isinstance(policy, dict)
+        or type(policy.get("version")) is not int
+        or policy["version"] != 1
+        or policy.get("context") != "prompt_and_output"
+        or "max_images" not in policy
+        or policy["max_images"] is not None
+        or not isinstance(policy.get("formats"), list)
+        or not policy["formats"]
+        or any(f not in ("png", "jpeg") for f in policy["formats"])
+        or any(type(policy.get(k)) is not int or policy[k] < 1 for k in required)
+    ):
+        raise ValueError("Unsupported vision settings.")
+    return policy
 
 
 def read_policy(name, info):

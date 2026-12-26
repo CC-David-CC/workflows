@@ -1,226 +1,197 @@
-import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from branchwrite.cow_client import OperationIndeterminate, RequestRejected
-from branchwrite.model_dispatch import ModelReconciliationRequired
-from branchwrite.records import CorruptLog, WriterBusy
 from peer import peer
-from pydantic import ValidationError
 from sss.records import digest
 
+from workflows.ahead import ahead
+from workflows.fleet import route
+from workflows.graph import graph
 from workflows.plan import Plan
 from workflows.probe import probe
-from workflows.runtime import Limits, WorkflowError, check_service, open_run
+from workflows.runtime import Limits, WorkflowError, WriterBusy, open_run
 
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.trace = self.enterContext(peer(self.root))
         self.state = self.root / "state"
+        self.trace = self.enterContext(peer(self.root))
 
-    def test_forked_continuations_and_restart(self):
-        with open_run(self.state, Limits()) as run:
-            base = run.prepare("Shared facts.")
-            first = run.fork("a", "First")
-            second = run.fork("b", "Second")
-            follow = run.fork("follow", "Revise it", "a")
-            self.assertEqual(first["text"], "hi")
-            self.assertEqual(follow["text"], "next")
-            self.assertEqual(base["head"]["tip"], second["source_snapshot"])
-            self.assertEqual(first["source_snapshot"], second["source_snapshot"])
-            self.assertEqual(follow["source_snapshot"], first["head"]["tip"])
-            self.assertNotEqual(first["head"]["tip"], second["head"]["tip"])
-            self.assertEqual(run.client.head(base["head"]["name"]).tip, base["head"]["tip"])
-            self.assertEqual(run.client.head(first["head"]["name"]).tip, first["head"]["tip"])
-            # Only the new suffix was sent for each inference, including the follow-up.
-            self.assertEqual(
-                [bytes(t[1]).decode() for t in self.trace],
-                ["user:First\nassistant:", "user:Second\nassistant:", "\nuser:Revise it\nassistant:"],
-            )
-        with open_run(self.state, Limits()) as run:
-            with patch.object(run.client.transport, "request", side_effect=AssertionError):
-                self.assertEqual(run.prepare("Shared facts."), base)
-                self.assertEqual(run.fork("a", "First"), first)
-                self.assertEqual(run.resume("follow"), follow)
-                self.assertEqual(run.status("b"), second)
-                with self.assertRaises(WorkflowError):
-                    run.prepare("changed")
-                with self.assertRaises(WorkflowError):
-                    run.fork("a", "changed")
-                self.assertEqual(run.status()["reserved_tokens"], 3072)
-        for path in self.state.rglob("*"):
-            if path.is_file():
-                self.assertNotIn(os.environ["BW_COW_API_KEY"].encode(), path.read_bytes())
-        self.assertEqual(len(self.trace), 3)
-
-    def test_partial_consumes_multiple_native_requests(self):
-        # A one-token first segment and a two-token continuation.
-        with open_run(self.state, Limits(chunk=2)) as run:
-            run.prepare("Base")
-            from peer import AnswerModel
-
-            original = AnswerModel.run_greedy_request
-
-            def smaller_first(model, sid, ids, count, **kwargs):
-                return original(model, sid, ids, 1 if ids else count, **kwargs)
-
-            with patch.object(AnswerModel, "run_greedy_request", smaller_first):
-                result = run.fork("split", "Hello", max_tokens=3)
-            self.assertEqual(result["text"], "hi!")
-            self.assertEqual(result["consumed_tokens"], 3)
-            self.assertEqual(len(result["operations"]), 3)
-            self.assertEqual(self.trace[-1][3], "active")
-
-    def test_exhaustion_never_releases_a_partial_or_blocks_a_sibling(self):
-        limits = Limits(tokens=4, branches=3)
-        with open_run(self.state, limits) as run:
-            run.prepare("Base")
-            partial = run.fork("small", "Answer", max_tokens=1)
-            self.assertNotIn("text", partial)
-            self.assertEqual(partial["status"], "budget_exhausted")
+    def test_exact_fork_reopens_without_provider(self):
+        with open_run(self.state) as run:
+            base = run.prepare("Facts")
+            a = run.fork("a", "Explore")
+            self.assertEqual(a["source_turn"], base["head"])
+            self.assertNotEqual(a["head"]["thread"], base["head"]["thread"])
+            self.assertEqual(a["usage"]["reuse_percent"], 60)
+        with patch.dict(os.environ, QCODEX_LAUNCHER_BIN="/missing"), open_run(self.state) as run:
+            self.assertEqual(run.prepare("Facts"), base)
+            self.assertEqual(run.fork("a", "Explore"), a)
+            self.assertEqual(run.resume("a"), a)
+            self.assertEqual(run.status()["settled_usage"]["cc"], 40)
+            self.assertEqual(run.status()["reserved_tokens"], 1536)
             with self.assertRaises(WorkflowError):
-                run.fork("child", "More", "small", 2)
-            self.assertEqual(len(self.trace), 1)
-            self.assertEqual(run.resume("small"), partial)
-            self.assertEqual(run.fork("other", "Try again", max_tokens=3)["status"], "complete")
+                run.prepare("Changed")
             with self.assertRaises(WorkflowError):
-                run.fork("bad", "More", max_tokens=1)
-            self.assertEqual(len(self.trace), 2)
-        with self.assertRaises(WorkflowError), open_run(self.state, Limits(tokens=8)):
-            pass
+                run.fork("a", "Changed")
+        self.assertEqual(len(self.trace.rows), 2)
 
-    def test_failed_preflight_has_no_inference_or_reservation(self):
-        with open_run(self.state, Limits()) as run:
-            run.prepare("Base")
-            with self.assertRaisesRegex(WorkflowError, "output tokens fit"):
-                run.fork("large", "x" * 32500, max_tokens=512)
+    def test_three_step_walk_returns_to_earlier_context(self):
+        with open_run(self.state) as run:
+            plan = ahead(run, "check", "Consider a change")
+            proposal, critique, revision = plan["forks"]
+            self.assertEqual(critique["source_turn"], proposal["head"])
+            self.assertEqual(revision["source_turn"], plan["base"]["head"])
+            self.assertEqual(revision["evidence"], ["check-proposal", "check-critique"])
+            self.assertEqual(len(graph(run)["edges"]), 5)
+        with open_run(self.state) as run:
+            self.assertEqual(ahead(run, "check", "Consider a change"), plan)
+        self.assertEqual(len(self.trace.rows), 4)
+
+    def test_budgets_and_invalid_graph_stop_before_billing(self):
+        with open_run(self.state, Limits(branches=2)) as run:
+            with self.assertRaises(WorkflowError):
+                ahead(run, "tooMany", "Question")
+            with self.assertRaises(WorkflowError):
+                Plan.model_validate(
+                    dict(context="C", forks=[dict(name="x", source="later", prompt="Q")])
+                ).execute(run)
             self.assertEqual(run.reserved(), 0)
-            self.assertFalse(self.trace)
-
-    def test_lost_generation_ack_and_reconciliation(self):
-        with open_run(self.state, Limits()) as run:
-            run.prepare("Base")
-            send = run.client.transport.request
-
-            def lose_reply(method, path, *args, **kwargs):
-                response = send(method, path, *args, **kwargs)
-                if path == "/cow/text/ask":
-                    raise OperationIndeterminate("lost acknowledgement")
-                return response
-
-            with patch.object(run.client.transport, "request", lose_reply):
-                with self.assertRaises(OperationIndeterminate):
-                    run.fork("lost", "First")
-            op = run.status("lost")["unresolved"]
-        with open_run(self.state, Limits()) as run:
-            with self.assertRaises(ModelReconciliationRequired):
-                run.fork("lost", "First")
-            self.assertEqual(len(self.trace), 1)
-            result = run.resume("lost")
-            self.assertEqual(result["text"], "hi")
-            self.assertEqual(result["operations"][-1], op)
-            self.assertEqual(len(self.trace), 1)
-
-    def test_missing_remote_operation_stays_pending(self):
-        with open_run(self.state, Limits()) as run:
-            run.prepare("Base")
-            send = run.client.transport.request
-
-            def lose_request(method, path, *args, **kwargs):
-                if path == "/cow/text/ask":
-                    raise OperationIndeterminate("lost request")
-                return send(method, path, *args, **kwargs)
-
-            with patch.object(run.client.transport, "request", lose_request):
-                with self.assertRaises(OperationIndeterminate):
-                    run.fork("lost", "Never arrived")
-            before = run.status("lost")
-            with self.assertRaises(OperationIndeterminate):
-                run.resume("lost")
-            self.assertEqual(run.status("lost"), before)
-            self.assertFalse(self.trace)
-
-    def test_auth_and_profile_mismatch(self):
-        with patch.dict(os.environ, BW_COW_API_KEY="incorrect"), open_run(self.state, Limits()) as run:
-            with self.assertRaises(RequestRejected):
-                run.prepare("No access")
-        with open_run(self.state, Limits()) as run:
+        self.assertFalse(self.trace.rows)
+        with open_run(self.state, Limits(tokens=513)) as run:
+            run.prepare("Context")
             with self.assertRaises(WorkflowError):
-                check_service(run.client, dict(run.profile, eos_tokens=[1]))
-        self.assertFalse(self.trace)
-
-    def test_corruption_and_writer_exclusion(self):
-        with open_run(self.state, Limits()) as run:
-            run.prepare("Base")
-            with self.assertRaises(WriterBusy), open_run(self.state, Limits()):
-                pass
-        with (self.state / "ledger/events.bwl").open("ab") as out:
-            out.write(b"broken")
-        with self.assertRaises(CorruptLog), open_run(self.state, Limits()):
+                run.fork("x", "Question", max_tokens=2)
+            self.assertEqual(run.reserved(), 512)
+        with self.assertRaises(WorkflowError), open_run(self.state, Limits()):
             pass
 
-    def test_plan_validates_before_dispatch_and_blocks_only_descendants(self):
-        data = {
-            "context": "Task",
-            "forks": [
-                {"name": "short", "prompt": "a", "max_tokens": 1},
-                {"name": "child", "source": "short", "prompt": "b", "max_tokens": 3},
-                {"name": "second", "prompt": "c", "max_tokens": 3},
-            ],
-        }
-        with open_run(self.state, Limits(tokens=7)) as run:
-            for invalid in [
-                {"source": "none"},
-                {"name": "short"},
-                {"max_tokens": 4},
-                {"name": "../other"},
-                {"max_tokens": True},
-                {"endpoint": "other"},
+    def test_reconcile_after_interrupted_stream(self):
+        with open_run(self.state) as run:
+            run.prepare("Facts")
+            with self.assertRaises(WorkflowError):
+                run.fork("x", "drop completion")
+            status = run.status("x")
+            self.assertEqual(status["status"], "pending")
+            self.assertIsNotNone(status["turn"])
+        with open_run(self.state) as run:
+            result = run.resume("x")
+            self.assertEqual(result["head"]["turn"], status["turn"])
+            self.assertEqual(result["text"], "hi")
+        self.assertEqual(len(self.trace), 1)
+
+    def test_unconfirmed_start_cannot_be_repeated(self):
+        with open_run(self.state) as run:
+            run.prepare("Facts")
+            with self.assertRaises(WorkflowError):
+                run.fork("x", "drop start")
+            with self.assertRaisesRegex(WorkflowError, "not be resubmitted"):
+                run.resume("x")
+            self.assertEqual(len(self.trace), 1)
+
+    def test_invalid_receipt_cannot_release_answer(self):
+        with open_run(self.state) as run:
+            run.prepare("Base")
+            for name, case in [
+                ("id", "mismatch"),
+                ("worker", "different worker"),
+                ("tokens", "overspend"),
             ]:
-                broken = json.loads(json.dumps(data))
-                broken["forks"][1].update(invalid)
-                with self.assertRaises((WorkflowError, ValidationError)):
-                    Plan.model_validate(broken).execute(run)
-                self.assertFalse(run.kernel.frames())
-            result = Plan.model_validate(data).execute(run)
-            self.assertEqual(
-                [row["status"] for row in result["forks"]], ["budget_exhausted", "blocked", "complete"]
+                with self.assertRaises(WorkflowError):
+                    run.fork(name, case)
+                self.assertNotIn("text", run.status(name))
+                self.assertEqual(run.status(name)["status"], "pending")
+
+    def test_billed_exhaustion_blocks_only_descendants(self):
+        with open_run(self.state) as run:
+            plan = Plan.model_validate(
+                dict(
+                    context="Facts",
+                    forks=[
+                        dict(name="a", prompt="exhaust"),
+                        dict(name="b", source="a", prompt="Follow"),
+                        dict(name="c", prompt="Other"),
+                    ],
+                )
             )
-            self.assertEqual(result["status"], "incomplete")
+            result = plan.execute(run)
+            self.assertEqual([r["status"] for r in result["forks"]], ["failed", "blocked", "complete"])
+            self.assertEqual(run.status("a")["error"], "output_limit")
+            self.assertEqual(run.status()["settled_usage"]["cc"], 60)
+            with self.assertRaises(WorkflowError):
+                run.fork("ignore", "review", evidence=["a"])
+            self.assertEqual(plan.execute(run), result)
             self.assertEqual(len(self.trace), 2)
+
+    def test_explicit_local_export_is_evidence_only(self):
+        with open_run(self.state) as run:
+            run.prepare("Facts")
+            answer = run.fork("x", "Readout")
+        other = self.root / "other"
+        params = dict(
+            thread=answer["head"]["thread"], model="model-a", original=os.environ["QCODEX_LAUNCHER_BIN"]
+        )
+        with self.assertRaises(WorkflowError):
+            route(other, None, dict(op="tree", args='pcc save note "invented"'), **params)
+        route(other, None, dict(op="tree", args='pcc save note "Last fact. Δ"'), **params)
+        with open_run(other, offline=True) as run:
+            item = run.status("note")
+            self.assertEqual(item["text"], "Last fact. Δ")
+            self.assertEqual(item["turn"], answer["head"]["turn"])
+            with self.assertRaises(WorkflowError):
+                run.parent("note")
+        view = route(
+            other,
+            None,
+            dict(op="btw", args='--on pcc --ahead --as verify --quote note "Last fact." Review'),
+        )
+        self.assertIn("verify-critique", view["body"])
+        self.assertIn("CC", view["body"])
+        self.assertIn("Last fact.", self.trace[-1]["prompt"])
+        self.assertNotIn("private line", self.trace[-1]["prompt"])
+
+    def test_anchor_forks_at_a_real_turn_without_a_paid_base(self):
+        with open_run(self.state) as run:
+            run.prepare("Facts")
+            head = run.fork("old", "Readout")["head"]
+        other = self.root / "anchored"
+        params = dict(
+            thread=head["thread"], model="model-a", original=os.environ["QCODEX_LAUNCHER_BIN"]
+        )
+        route(other, None, dict(op="tree", args="pcc anchor"), **params)
+        with open_run(other) as run:
+            self.assertEqual(run.reserved(), 0)
+            self.assertEqual(run.parent("base"), head)
+            self.assertTrue(graph(run, details=True)["nodes"][0]["anchored"])
+            with self.assertRaises(WorkflowError):
+                run.prepare("Changed")
+            answer = run.fork("question", "Check")
+            self.assertEqual(answer["source_turn"], head)
+            self.assertEqual(run.status()["settled_usage"]["cc"], 20)
+            with open_run(other, offline=True) as reader:
+                self.assertEqual(reader.status("question"), answer)
+        self.assertEqual(len(self.trace.rows), 3)
+
+    def test_writer_exclusion_and_state_protection(self):
+        with open_run(self.state):
+            with self.assertRaises(WriterBusy), open_run(self.state):
+                pass
+        self.state.chmod(0o755)
+        with self.assertRaises(WorkflowError), open_run(self.state):
+            pass
+        link = self.root / "link"
+        link.symlink_to(self.state)
+        with self.assertRaises(WorkflowError), open_run(link):
+            pass
 
     def test_sss_scores_only_the_returned_answer(self):
-        with open_run(self.state, Limits()) as run:
+        with open_run(self.state) as run:
             result = probe(run, "math.add.carry", 0, 2, 256)
-            # The CPU fixture replies "hi" to every first question.
             self.assertEqual(result["status"], "fail")
             self.assertNotIn("text", result["inference"])
             self.assertEqual(result.pop("evidence_sha256"), digest(result))
-            self.assertEqual(len(self.trace), 1)
-
-    def test_lost_fork_ack_recovers_the_original_branch(self):
-        with open_run(self.state, Limits()) as run:
-            run.prepare("Shared context")
-            send = run.client.transport.request
-
-            def lose_reply(method, path, *args, **kwargs):
-                value = send(method, path, *args, **kwargs)
-                if path == "/cow/fork":
-                    raise OperationIndeterminate("lost reply")
-                return value
-
-            with patch.object(run.client.transport, "request", lose_reply):
-                with self.assertRaises(OperationIndeterminate):
-                    run.fork("lost", "First")
-            operation = run.status("lost")["unresolved"]
-            self.assertFalse(self.trace)
-        with open_run(self.state, Limits()) as run:
-            answer = run.resume("lost")
-            self.assertEqual(answer["operations"][0], operation)
-            self.assertEqual(answer["text"], "hi")
             self.assertEqual(len(self.trace), 1)

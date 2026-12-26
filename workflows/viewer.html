@@ -25,7 +25,7 @@ button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-vis
 button:disabled{cursor:default;opacity:.55}
 .node{width:174px;height:74px;position:absolute;text-align:left;box-shadow:0 2px 5px #152f4010;border-radius:10px;padding:10px 13px}
 .node strong,.node small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.node strong{font-size:16px}
+.node strong{font-size:16px}.node small{font-size:12px;font-weight:500}
 .node[aria-pressed=true]{border:2px solid var(--teal);background:#e5faf2;box-shadow:0 0 0 4px #006d6414}
 .node[aria-pressed=true] strong{color:#00564c}
 .grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
@@ -42,7 +42,7 @@ pre{font:inherit;margin:7px 0 12px;white-space:pre-wrap;overflow-wrap:anywhere;m
 #links{margin-top:12px}
 @media(max-width:800px){.grid{grid-template-columns:minmax(0,1fr)}section{padding:15px}header b{margin-left:0}}
 </style>
-<header><strong>Workflows</strong><span>Private Context COW</span><b id="badge">Offline snapshot</b></header>
+<header><strong>Workflows</strong><span>Qcodex · PCC</span><b id="badge">Offline snapshot</b></header>
 <main>
 <div class="row"><h1>Exploration graph</h1><i class="legend"></i>Context <i class="legend alt"></i>Evidence</div>
 <p class="muted" id="summary"></p>
@@ -74,7 +74,7 @@ let current;
 function el(tag,text){const child=document.createElement(tag);child.textContent=text;return child}
 function button(text,action){const child=el("button",text);child.onclick=action;return child}
 if(data.demo)$("badge").textContent="Example · illustrative answers";
-$("summary").textContent=data.nodes.length+" checkpoints · "+data.reserved_tokens.toLocaleString()+" of "+data.limits.tokens.toLocaleString()+" output tokens reserved";
+$("summary").textContent=data.nodes.length+" nodes · "+data.reserved_tokens.toLocaleString()+" of "+data.limits.tokens.toLocaleString()+" output tokens reserved"+(data.settled_usage?" · "+data.settled_usage.cc.toLocaleString()+" CC":"");
 for(const n of data.nodes){
  if(!levels.has(n.depth))levels.set(n.depth,[]);
  levels.get(n.depth).push(n);
@@ -88,7 +88,7 @@ $("lines").setAttribute("width",width);$("lines").setAttribute("height",height);
 columns.forEach((d,x)=>levels.get(d).forEach((n,y)=>{
  const left=25+x*244, top=height/2+(y-(levels.get(d).length-1)/2)*112-37;
  const b=button("",()=>show(n.name));b.className="node";b.title=n.name;
- b.append(el("strong",n.name),el("small",n.status+(n.consumed_tokens?" · "+n.consumed_tokens+" tokens":"")));
+ b.append(el("strong",n.name),el("small",n.status==="complete" && n.usage ? n.usage.cc.toLocaleString()+" CC · "+Math.round(n.usage.reuse_percent)+"% reuse" : n.status));
  b.style.left=left+"px";b.style.top=top+"px";$("map").append(b);
  positions.set(n.name,{x:left,y:top+37,b});
 }));
@@ -106,9 +106,9 @@ function show(key){
  current=nodes.get(key);
  for(const [name,pos] of positions)pos.b.setAttribute("aria-pressed",String(key===name));
  positions.get(key).b.scrollIntoView({block:"nearest",inline:"nearest"});
- $("title").textContent=key;$("status").textContent=current.status+(current.snapshot?" · snapshot "+current.snapshot.slice(0,12):"");
- $("kind").textContent=key==="base"?"Shared context":"Question";
- $("prompt").textContent=current.context||current.prompt||"";
+ $("title").textContent=key;$("status").textContent=current.status+(current.anchored?" · anchored chat":"")+(current.error?" · "+current.error:"")+(current.usage?" · "+current.usage.cc.toLocaleString()+" CC · "+current.usage.reuse_percent+"% reuse · "+current.usage.accepted.toLocaleString()+" generated":"");
+ $("kind").textContent=key==="base"?"Shared context":current.status==="evidence"?"Saved finding":"Question";
+ $("prompt").textContent=current.context||current.prompt||(current.anchored?"Pinned Qcodex turn "+current.head.turn:"");
  $("answer").textContent=current.text||"";
  $("response").hidden=!current.text;$("notice").textContent="";
  $("links").replaceChildren();$("incoming").replaceChildren();

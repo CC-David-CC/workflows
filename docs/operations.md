@@ -1,36 +1,38 @@
 # Operate a workflow
 
-## State, budget and recovery
+## Private state
 
-Each run uses an owner-only directory under `$XDG_STATE_HOME/workflows` or `~/.local/state/workflows`. A supplied directory must be owned by the caller with mode 0700. Keep it outside version control. BranchWrite stores prompts, outputs, image identities, operation journals and receipts. PCC owns the authoritative histories, image retention and physical checkpoints.
+A graph lives under `$XDG_STATE_HOME/workflows/graphs/NAME`, defaulting to `~/.local/state/workflows/graphs/NAME`. Without a name the launcher creates a fresh `run-…` directory and prints its location. Reuse the name with `--graph`, or supply a private mode 0700 directory with `--state`. Older ledger directories stay untouched. Use a fresh name for this implementation.
 
-The default allowance is 12 forks, 16,384 reserved output tokens and 512 tokens per native generation request. `--branches`, `--tokens` and `--chunk` set these when starting a run. Reopening reads the original settings. Each fork reserves its full `max_tokens`, even after interruption. The limit for one fork is the smaller of 16,384 and 64 times the chunk size. The aggregate allowance covers PCC output. Inputs, the main agent, an optional advisor, storage and provider billing have separate costs.
+The graph's SQLite file contains prompts, answers, evidence, receipts and exact Qcodex thread and turn IDs. A new standalone graph stores its Qcodex sessions under `data/` in the same directory. An anchored graph references the existing local Qcodex data directory. Keep that history to make more forks. A graph can survive a cold worker cache. Cache eviction can raise the price of a later turn.
 
-One writer coordinates each ledger. The host executes a plan in order. Siblings inherit the same immutable parent even when executed at different times. An exhausted branch cannot serve as a result or evidence. Its dependent nodes are blocked and independent nodes can still run. A transport exception interrupts the call so the original operation can be inspected.
+Only use `/tree pcc anchor` when every client that opens the graph may consult the inherited history. This stores the identifiers without copying the parent transcript into the graph index. To share a smaller selection, use `/tree pcc save finding "exact quote"` instead. Treat the graph directory and exported HTML as private. They can contain source material or sensitive answers.
+
+## Budget and recovery
+
+The default budget is 12 forks and 16,384 reserved output tokens. Set `--branches`, `--tokens` and `--chunk` when creating a graph with Workflows. A standalone base reserves one chunk, by default 512 tokens. A pinned chat base reserves zero. A look-ahead reserves 3 × 3,072 by default. The CLI `ahead --max-tokens` sets the allowance for each step. Reservations bound output across the graph. CC also depends on model, new input, reuse and generated tokens.
+
+One writer can extend a graph at a time. Status and graph reads can inspect committed results during generation. A name binds the complete request including its parent, evidence, images and output allowance. Identical requests return the saved answer. New inputs need a new name.
 
 ```bash
-workflows status --state "$state"
-workflows status --state "$state" diagnosis
-workflows resume --state "$state" diagnosis
+workflows status --graph design
+workflows status --graph design review-critique
+workflows resume --graph design review-critique
 ```
 
-Resume using the original name, including `base` for an interrupted context load. Completed calls with identical inputs return the stored answer. A changed prompt, quote, image order or source requires a new name. For an unknown outcome, keep the state and inspect the original operation on PCC. A missing receipt cannot establish failure or authorize duplicate execution. An unsettled advisor turn is never automatically relaunched.
+Qcodex waits for the host to commit the new thread ID before generation. When both IDs are available, recovery reads the existing turn and checks its receipt. The host does not resubmit a paid turn. If a start acknowledgement was lost, inspect the thread manually before choosing a new name. Before dispatch, an unstarted request can still start on resume. For an unstarted image request, repeat the original command with its files.
 
-A single native HTTP read has a 900-second timeout. The generated MCP configuration allows 1,800 seconds per tool call. Very long plans may exceed that limit. Split them into smaller extensions of the same graph. A cancelled client wait does not prove the worker stopped. Check the original state first.
+Failed turns with settled usage show the charge. An output limit includes any thinking tokens. Use a fresh name with a larger allowance if needed. A failed node cannot be a parent or evidence. Plans skip dependent turns and can finish independent siblings. The host allows 1,200 seconds per helper exchange. MCP allows 1,800 seconds per tool call. Split long plans into separate calls to keep them within the deadline.
 
-## Ordinary Qcodex turns
+## Understand receipts
 
-The [catalog-aware Qcodex client](https://github.com/CC-David-CC/codex/blob/fd65a4163e002c6c32f51286883cfe5c9e611b47/codex-rs/tui/src/chatwidget/protocol.rs#L559-L571) requests a per-turn usage summary after a successful live turn on a catalog worker, including Qwen4 and NemoChonk. This works without a goal. The [launcher](https://github.com/CC-David-CC/codex/blob/fd65a4163e002c6c32f51286883cfe5c9e611b47/qcodex/qcodex.py#L1100-L1130) polls up to five times for settlement. Replays and interrupted turns skip this automatic lookup. A missing or pending receipt does not mean zero cost. Look up the original turn with the following command.
+`workflows status` includes the model, reserved output and settled totals. Each paid turn reports CC, accepted output, newly evaluated input, resident, RAM and disk tokens. Reuse divides the sum of those three cache counts by all measured input. A new fork can have zero cache hits. In particular, a read-only fork can have a different prefix from a full interactive chat. The parent chat's earlier bill and separately metered advisor requests are outside the graph total.
+
+Use the original Qcodex turn and thread IDs for an ordinary chat receipt, including turns outside a goal.
 
 ```bash
 qcodex turn-usage --thread THREAD_UUID --turn TURN_UUID --summary
 ```
-
-Use the original provider's receipt for CC, resident, RAM, disk, newly evaluated and generated counts. The native graph reports its own output and reservation counts. It cannot infer WebOS billing. The terminal can request an automatic title in a separate turn. A single receipt describes its own thread and turn only.
-
-On the same worker, `/btw QUESTION` gives the side turn a distinct identity and passes its parent thread to the gateway. The serving worker must validate the prefix. NemoChonk can reuse a resident prompt or reply checkpoint when the owner, lineage, model, tokens, positions and images match. An eviction or mismatch can require a fresh prefill. Structured output takes a separate path. Saved jobs, disk checkpoints and cross-host copies require their own support. A native graph created with `/btw --on pcc` uses the separately configured BranchWrite connection.
-
-See [image budgets and model swaps](images.md#swap-a-worker) for catalog and independent worker checks.
 
 ### Stream failures
 
@@ -40,7 +42,7 @@ Full filesystem access alone does not establish that a particular shell command 
 
 ## Qcodex desktop builds
 
-Keep Qcodex release production in [the catalog integration branch](https://github.com/CC-David-CC/codex/tree/workflows/catalog-receipts). Its [Ubuntu and Windows 11 instructions](https://github.com/CC-David-CC/codex/blob/fd65a4163e002c6c32f51286883cfe5c9e611b47/README.md#build-qcodex-in-ubuntu) cover prerequisites. The Linux and WSL 2 path uses a paired launcher and native runtime. Native Windows packaging remains open. The BranchWrite ledger currently uses POSIX locks.
+Keep Qcodex release production in [the catalog integration branch](https://github.com/CC-David-CC/codex/tree/workflows/catalog-receipts). Its [Ubuntu and Windows 11 instructions](https://github.com/CC-David-CC/codex/blob/950dc3aac082d13528b1b8e2eca868e3c02e425a/README.md#build-qcodex-in-ubuntu) cover prerequisites. The Linux and WSL 2 path uses a paired launcher and native runtime. Native Windows packaging remains open. Workflows uses POSIX file locks.
 
 `workflows-client` checks and selects trusted releases for future Workflows launches only. It leaves the installed Qcodex shortcuts, existing processes, credentials and Codex settings in place. The default follows `qcodex` on PATH. Use the Linux filesystem for builds and state under WSL.
 
@@ -52,17 +54,13 @@ workflows-client use /path/to/paired-release
 workflows-client reset
 ```
 
-`build` runs the fork's package builder for x86-64 Linux and prints the staged release path. It requires the Rust build toolchain and sufficient space for the full build. Supply that path to `check` and `use`, or use an existing trusted directory with `launcher/qcodex.py` and `runtime/bin/codex`. Verification runs the executable with `--version`. It checks the launcher protocol and files, not the authenticity of arbitrary executables. Keep the previous directory to roll back with `use`. `reset` returns to PATH.
+`build` runs the fork's package builder for x86-64 Linux and prints the staged release path. It requires the Rust build toolchain and sufficient space for the full build. Supply that path to `check` and `use`, or use an existing trusted directory with `launcher/qcodex.py` and `runtime/bin/codex`. Verification runs the executable with `--version`. Use a trusted source for the executable. The check validates the launcher protocol and required files. Keep the previous directory to roll back with `use`. `reset` returns to PATH.
 
-The tested launcher layouts include [catalog-receipts](https://github.com/CC-David-CC/codex/tree/fd65a4163e002c6c32f51286883cfe5c9e611b47/qcodex), [three-gpu-context](https://github.com/CC-David-CC/codex/tree/d084662f159bf5d5a758873984ae2139713545d9/qcodex) and [notebook-mcp](https://github.com/CC-David-CC/codex/tree/246e7786cb9b5230e780c9f293282fa56ffcbe4a/qcodex). Workflows stages a temporary copy of a recognized launcher, reuses its original runtime and modules and relays existing placement actions. A different launcher on PATH gets MCP without the desktop actions. Test new launcher hashes against the fleet protocol before adding them.
+The paired release must include `launcher/workflow_turn.py` and the matching Qcodex launcher for graph inference. A native binary version check alone cannot establish this. Run `workflows doctor` after switching. Set `QCODEX_WORKFLOW_MODEL` for a new standalone CLI graph or use `qcodex --graph NAME -m MODEL`. Existing graphs retain their original worker. See [image budgets and model swaps](images.md#swap-a-worker).
 
 ## Verification
 
-```bash
-scripts/test
-```
-
-This fetches [the test revision of PCC](https://github.com/CC-David-CC/Private_Context_COW/commit/cb9ab527c77c1c3c6573d606e6cce05dcd8f8267) in the user cache and runs lint, formatting checks and unit tests. Set `PCC_ROOT` to a local PCC checkout to test another revision. The suite starts authenticated loopback HTTP services with PCC's CPU fixtures and exercises the real BranchWrite client, kernel and MCP stdio transport. Optional tests are reported as skipped unless enabled.
+`scripts/test` syncs the locked Python environment and runs lint, formatting checks and the deterministic stdio tests. The optional client tests use installed binaries and local fixtures. To include them and the 200-image gallery test, run the following in a trusted checkout.
 
 ```bash
 CODEX_BIN=$(command -v codex) \
@@ -71,6 +69,6 @@ QCODEX_LAUNCHER_BIN=$(command -v qcodex) \
 WORKFLOWS_TEST_TUI=1 WORKFLOWS_TEST_200=1 scripts/test
 ```
 
-The two `*_BIN` runtime paths must be native executables that accept a test provider. The launcher path is separate. The client tests use a temporary home and scripted loopback Responses events. They exercise delegation, recovery and isolation without account traffic, model weights or GPU execution. The desktop test runs the placement helper and native version command. The optional Linux terminal test checks an ordinary NemoChonk receipt and the parent and child IDs sent for `/btw`. It uses the catalog integration build with a local test provider and a simulated billing helper. The 200-image test checks explicit grouping, prefix reuse and encoder calls with synthetic CPU inputs.
+The two `*_BIN` runtime paths must be native executables that accept a test provider. The launcher path is separate. The client tests use a temporary home and scripted loopback Responses events. They exercise delegation, recovery and isolation without account traffic, model weights or GPU execution. The desktop test runs the placement helper and native version command. The optional Linux terminal test checks an ordinary NemoChonk receipt and the parent and child IDs sent for `/btw`. It uses the catalog integration build with a local test provider and a simulated billing helper. The 200-image test checks grouping, parent selection and the exact image placements passed to a local Qcodex test peer.
 
-For one real, separately billed development probe after connecting PCC, use `workflows probe math.add.carry --seed 2`. S³ generates the public prompt and grades the returned answer locally. The report includes the implementation identity, profile, result and evidence hashes. A failed grade is a test result. The deterministic fixture deliberately gives a wrong arithmetic answer to exercise that path.
+For a billed smoke test on an available worker, run `workflows ahead --graph smoke check "Check 5 times 7 minus 4."`. Repeating the exact command should return identical thread IDs and receipts. Check the graph with `workflows status --graph smoke`.

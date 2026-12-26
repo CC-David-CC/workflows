@@ -1,22 +1,17 @@
-"""A single BranchWrite workflow with a bounded set of independent PCC forks."""
+"""Private graph index. Qcodex owns the saved conversations and PCC owns model state."""
 
-import hashlib
+import asyncio
+import fcntl
 import json
 import os
 import re
+import sqlite3
 import stat
-import uuid
-from contextlib import contextmanager
+import tempfile
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-
-from branchwrite.client_setup import connection_path, key_for_connection, read_connection
-from branchwrite.cow_client import BranchHead, CowClient, OperationIndeterminate, OperationJournal
-from branchwrite.cow_fork import dispatch_fork, fork_call
-from branchwrite.image_policy import ImageBudget
-from branchwrite.kernel import CallSpec, FrameKernel, ResultContract
-from branchwrite.model_dispatch import ModelAdapter, admit_model, step_model
-from branchwrite.records import Artifact, RuntimeLog, decode, encode
+from uuid import UUID
 
 
 class WorkflowError(ValueError):
@@ -45,70 +40,19 @@ def check_name(name):
         raise WorkflowError("Use 1–48 letters, digits, underscores or hyphens, starting with a letter.")
 
 
+class WriterBusy(WorkflowError):
+    pass
+
+
 def image_ids(images, policy):
-    budget = ImageBudget(policy)
-    result = []
-    for image in images:
-        try:
-            budget.add(image)
-        except ValueError as exc:
-            raise WorkflowError(str(exc)) from exc
-        result.append(hashlib.sha256(image).hexdigest())
-    return result
+    from .images import image_ids as ids
 
-
-def image_parts(images, text):
-    return [*({"type": "image", "image_id": key} for key in images), {"type": "text", "text": text}]
-
-
-def connect(state: Path):
-    """Use BranchWrite's own settings and key binding. Never take an endpoint from MCP."""
-    path = connection_path()
-    if not path.is_file():
-        raise WorkflowError("Configure BranchWrite first or set BW_COW_CONNECTION.")
-    config = read_connection(path)
-    key = key_for_connection(config)
-    if not key:
-        raise WorkflowError("Set BW_COW_API_KEY or use the matching saved BranchWrite credential.")
-    client = CowClient.http(
-        config["endpoint_url"],
-        journal=OperationJournal(state / "operations"),
-        api_key=key,
-        endpoint_pin=config["endpoint_pin"],
-        # Bound a single HTTP read while allowing slow prefill and cold restores.
-        timeout=900,
-    )
-    return client, {k: config[k] for k in ("model_contract_id", "execution_profile_id", "eos_tokens")}
-
-
-def check_service(client, profile):
-    report = client.require_capabilities(
-        profile["model_contract_id"],
-        profile["execution_profile_id"],
-        required=("text", "branches", "controllers"),
-    )
-    info = client.transport.request("GET", "/cow/info").json_value
-    if (
-        not isinstance(info, dict)
-        or info.get("service") != "context-cow"
-        or any(info.get(k) != v for k, v in profile.items())
-    ):
-        raise WorkflowError("PCC model, profile or EOS tokens differ from the BranchWrite connection.")
-    return {
-        "service": "context-cow",
-        **profile,
-        "scheduling": report.get("scheduling"),
-        "image_policy": client.image_policy,
-        "features": {
-            k: report["features"][k]
-            for k in ("images", "physical_prefix_sharing", "native_residency", "pause_resume")
-            if k in report["features"]
-        },
-    }
+    return ids(images, policy) if images else []
 
 
 @contextmanager
-def open_run(state: Path, limits: Limits | None = None, *, offline=False):
+def open_run(state, limits=None, *, offline=False):
+    state = state.expanduser().absolute()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = state.lstat()
     if (
@@ -117,397 +61,374 @@ def open_run(state: Path, limits: Limits | None = None, *, offline=False):
         or stat.S_IMODE(info.st_mode) != 0o700
     ):
         raise WorkflowError("Use a private state directory owned by you with mode 0700.")
-    with RuntimeLog(state / "ledger") as log:
-        client, profile = (None, None) if offline else connect(state)
-        yield Run(FrameKernel(log), client, profile, limits)
+    path = state / "graph.sqlite3"
+    if (state / "ledger/events.bwl").exists() and not path.exists():
+        raise WorkflowError("This directory contains a legacy graph. Choose a fresh graph name.")
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise WorkflowError("The graph database must be a regular file.")
+    if offline and path.exists():
+        # Snapshot reads can inspect already committed turn IDs while a worker is busy.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            yield Run(state, db, limits, True)
+        return
+    # Never wait behind a network call holding the graph. One writer serializes the
+    # budget check, the durable dispatch record and receipt reconciliation.
+    with os.fdopen(
+        os.open(state / "graph.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+b"
+    ) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WriterBusy("This graph is busy. Check its status after the current turn.") from exc
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=FULL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS nodes (
+                    name TEXT PRIMARY KEY, request TEXT NOT NULL, thread TEXT UNIQUE,
+                    turn TEXT UNIQUE, result TEXT
+                );
+                CREATE TABLE IF NOT EXISTS findings (name TEXT PRIMARY KEY, data TEXT NOT NULL);
+            """)
+            yield Run(state, db, limits, offline)
 
 
 class Run:
-    """The BranchWrite kernel is the only index of requests and their dispositions."""
-
-    def __init__(self, kernel, client, profile, limits):
-        self.kernel = kernel
-        self.log = kernel.log
-        self.client = client
-        saved = self.inputs("run") if kernel.frames() else None
-        self.limits = limits or (Limits(**saved["limits"]) if saved else Limits())
-        self.jobs = {f["id"][4:]: f["id"] for f in kernel.frames() if f["id"].startswith("job-")}
-        if client is None:
-            self.profile = saved["profile"] if saved else {}
-            self.id = saved["id"] if saved else None
-            return
-        self.profile = profile
-        self.id = saved["id"] if saved else "wf-" + uuid.uuid4().hex
-        self.adapter = ModelAdapter(
-            client,
-            run_id=self.id,
-            model_contract_id=profile["model_contract_id"],
-            execution_profile_id=profile["execution_profile_id"],
-            eos_tokens=tuple(profile["eos_tokens"]),
-        )
-        self.config = {
-            "id": self.id,
-            "version": 1,
-            "adapter": self.adapter.identity,
-            "limits": asdict(self.limits),
-            "profile": profile,
+    def __init__(self, state, db, limits, offline):
+        self.state, self.db, self.offline = state, db, offline
+        saved = self.get("config")
+        self.limits = Limits(**saved["limits"]) if saved else limits or Limits()
+        if limits and self.limits != limits:
+            raise WorkflowError("The saved graph has different limits.")
+        self.profile = saved["profile"] if saved else {"backend": "qcodex"}
+        self._info = None
+        self.jobs = {
+            row["name"]: row["name"]
+            for row in db.execute("SELECT name FROM nodes WHERE name!='base' ORDER BY rowid")
         }
-        if saved and saved != self.config:
-            raise WorkflowError("This run has different limits, endpoint or model bindings.")
+        self.findings = {
+            r["name"]: json.loads(r["data"])
+            for r in db.execute("SELECT * FROM findings ORDER BY rowid")
+        }
 
-    def put(self, data):
-        return self.log.put_artifact(encode(data))
+    def get(self, key):
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
 
-    def inputs(self, frame):
-        return decode(self.log.read_artifact(Artifact(*self.kernel.frame(frame)["inputs"])))
+    def remember(self, key, value):
+        self.db.execute("INSERT INTO settings VALUES (?,?)", (key, json.dumps(value)))
 
-    def result(self, frame):
-        item = self.kernel.frame(frame)
-        if item["state"] != "Closed":
-            raise WorkflowError("Only completed results can be used as sources.")
-        return self.kernel.slot_value(item["parent"], item["parent_epoch"], item["slot"])
+    def save_finding(self, name, thread, turn, text):
+        check_name(name)
+        check_text(text)
+        item = dict(
+            name=name, thread=str(UUID(thread)), turn=str(UUID(turn)), text=text, status="evidence"
+        )
+        if name == "base" or name in self.jobs:
+            raise WorkflowError("Use an unused name for this answer.")
+        if name in self.findings:
+            if self.findings[name] != item:
+                raise WorkflowError("This name is already bound to another answer.")
+            return
+        self.db.execute("INSERT INTO findings VALUES (?,?)", (name, json.dumps(item)))
+        self.findings[name] = item
+
+    def _node(self, name):
+        return self.db.execute("SELECT * FROM nodes WHERE name=?", (name,)).fetchone()
+
+    def _insert(self, name, req):
+        if self.offline:
+            raise WorkflowError("Cannot generate offline.")
+        self.db.execute("INSERT INTO nodes (name,request) VALUES (?,?)", (name, json.dumps(req)))
+        if name != "base":
+            self.jobs[name] = name
+
+    def inputs(self, name):
+        return json.loads(self._node(name)["request"])
+
+    def _record(self, name):
+        row = self._node(name)
+        if row is None or not row["result"]:
+            raise WorkflowError("Choose a completed source or prepare a base first.")
+        return json.loads(row["result"])
+
+    def result(self, name):
+        record = self._record(name)
+        if record.get("failed"):
+            raise WorkflowError("Use a completed answer. The selected turn failed.")
+        return record
+
+    def worker(self):
+        from .live import info
+
+        if self._info is None:
+            model = self.profile.get("model")
+            self._info = info(model)
+            if model and self._info["model"] != model:
+                raise WorkflowError("The model bound to this graph is unavailable.")
+            self.profile["model"] = self._info["model"]
+        return self._info
 
     def image_policy(self):
-        # Reuse BranchWrite's validated response while planning the gallery.
-        # prepare and fork refresh capabilities before issuing new work.
-        if self.client.image_policy is None:
-            check_service(self.client, self.profile)
-        return self.client.image_policy
+        policy = self.worker().get("image_policy")
+        if not policy:
+            raise WorkflowError("Choose a Qcodex worker with advertised vision support.")
+        return policy
 
-    def upload(self, namespace, images, ids):
-        verified = set()
-        for image, expected in zip(images, ids, strict=True):
-            if expected in verified:
-                continue
-            uploaded = self.client.upload_image(namespace, image)
-            if uploaded.image_id != expected:
-                raise WorkflowError("Image upload digest changed.")
-            verified.add(expected)
+    def base_reservation(self):
+        return 0 if self._node("base") else self.limits.chunk
+
+    def reserved(self):
+        return sum(self.inputs(n)["max_tokens"] for n in self.jobs) + (
+            self.inputs("base")["max_tokens"] if self._node("base") else 0
+        )
+
+    def anchor(self, thread, turn, model):
+        """Pin a host-selected Qcodex boundary without recording or charging its history."""
+        from .live import info, reference
+
+        head = reference(thread, turn)
+        if self._node("base"):
+            if self.parent("base") != head:
+                raise WorkflowError("This graph already has a different base. Use a new graph.")
+            return
+        if self.offline or self.get("config"):
+            raise WorkflowError("Choose an empty graph for the current turn.")
+        self._info = info(model)
+        self.profile.update(model=self._info["model"], anchored=True)
+        home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share").absolute()
+        self.db.execute("BEGIN")
+        try:
+            self.remember("config", dict(profile=self.profile, limits=asdict(self.limits)))
+            self.remember("data_home", str(home))
+            req = dict(image_ids=[], max_tokens=0)
+            self.db.execute(
+                "INSERT INTO nodes VALUES (?,?,?,?,?)",
+                (
+                    "base",
+                    json.dumps(req),
+                    head["thread"],
+                    head["turn"],
+                    json.dumps(dict(head=head, anchored=True)),
+                ),
+            )
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
 
     def prepare(self, context, images=()):
         check_text(context)
+        if self.limits.chunk > self.limits.tokens:
+            raise WorkflowError("Reserve at least one chunk for the base acknowledgement.")
         ids = image_ids(images, self.image_policy() if images else None)
-        root_input = {"context": context, "image_ids": ids}
-        k = self.kernel
-        if not k.frames():
-            k.create_root(
-                "run",
-                "attempt-run",
-                self.put(("workflows", 1, root_input)),
-                self.put(self.config),
-                ResultContract("Session", "record"),
-            )
-        root = k.frame("run")
-        if decode(self.log.read_artifact(Artifact(*root["definition"]))) != (
-            "workflows",
-            1,
-            root_input,
-        ):
-            raise WorkflowError("The base is immutable. Start another run for a new context.")
-        if root["epoch"] == 0:
-            # Reserve independent scopes up front. An unfinished native call owns its
-            # own scope and can never be mistaken for a completed sibling.
-            definition = self.put(("workflows.scope", 1))
-            inputs = self.put(self.config)
-            calls = [
-                CallSpec(
-                    "base",
-                    "attempt-base",
-                    "base",
-                    "EXPAND",
-                    definition,
-                    self.put(root_input),
-                    ResultContract("Context", "record"),
+        req = dict(context=context, image_ids=ids, max_tokens=self.limits.chunk)
+        if self._node("base"):
+            if req != self.inputs("base"):
+                raise WorkflowError(
+                    "The base is immutable. Choose a new graph for a different context."
                 )
-            ]
-            for name in ["advisor", *(f"slot-{i}" for i in range(self.limits.branches))]:
-                calls.append(
-                    CallSpec(
-                        name,
-                        "attempt-" + name,
-                        name,
-                        "FLOW",
-                        definition,
-                        inputs,
-                        ResultContract("Branch", "record"),
-                    )
-                )
-            k.spawn("run", expected_epoch=0, calls=tuple(calls), next_pc=1)
-        base = k.frame("base")
-        if base["state"] != "Closed":
-            op = self.id + "-context"
-            if base["dispatch"] is None:
-                service = check_service(self.client, self.profile)
-                if images and not service["features"].get("images", {}).get("enabled"):
-                    raise WorkflowError("The selected PCC service does not support image input.")
-                ns = self.client.create_namespace("Workflows " + self.id, self.id + "-namespace")
-                messages = [{"role": "system", "content": context}]
-                if images:
-                    self.upload(ns["namespace_id"], images, ids)
-                    parts = image_parts(ids, "Use these images as shared reference material.")
-                    messages.append({"role": "user", "content": parts})
-                request = {"namespace": ns["namespace_id"], "messages": messages}
-                k.dispatch("base", op, self.put(request))
-                ready = self.client.load_context(self.id, ns["namespace_id"], messages, op)
-            else:
-                ready = self.client.read_completed_generation(op)
-            self._record_base(ready, op)
-        return {"name": "base", "status": "ready", **self.result("base")}
-
-    def _record_base(self, ready, op):
-        receipt = ready.receipt
-        if (
-            receipt.branch.name != self.id
-            or receipt.branch.revision != 1
-            or any(
-                receipt.raw.get(key) != self.profile[key]
-                for key in ("model_contract_id", "execution_profile_id")
-            )
-        ):
-            raise WorkflowError("PCC returned a different context or model binding.")
-        self.kernel.record_result(
-            "base",
-            op,
-            {
-                "head": asdict(receipt.branch),
-                "operation_id": op,
-                "image_ids": self.inputs("base")["image_ids"],
-            },
-        )
+        else:
+            if not self.get("config"):
+                self.worker()
+                self.remember("config", dict(profile=self.profile, limits=asdict(self.limits)))
+            self._insert("base", req)
+        self._drive("base", images)
+        return self._base()
 
     def parent(self, source):
-        if source == "base" and self.kernel.frames() and self.kernel.frame("run")["epoch"]:
-            return BranchHead.parse(self.result("base")["head"])
-        if source not in self.jobs:
-            raise WorkflowError("Unknown source. Prepare the base or choose a completed fork.")
-        return BranchHead.parse(self.result(self.jobs[source])["head"])
-
-    def reserved(self):
-        return sum(self.inputs(frame)["max_tokens"] for frame in self.jobs.values())
+        return self.result(source)["head"]
 
     def fork(self, name, prompt, source="base", max_tokens=1024, evidence=(), *, images=()):
         from .graph import normalize, with_evidence
 
-        evidence = normalize(evidence)
         check_name(name)
-        check_text(prompt)
         check_name(source)
-        if name == "base":
-            raise WorkflowError("The name base is reserved.")
-        if type(max_tokens) is not int or not 1 <= max_tokens <= min(16384, self.limits.chunk * 64):
-            raise WorkflowError("Invalid output allowance for the configured request size.")
-        head = self.parent(source)
-        content = with_evidence(self, prompt, source, evidence)
-        ids = image_ids(images, self.image_policy() if images else None)
-        request = {
-            "source": source,
-            "head": asdict(head),
-            "prompt": prompt,
-            "max_tokens": max_tokens,
-            "evidence": list(evidence),
-            "content": image_parts(ids, content) if ids else content,
-            "image_ids": ids,
-        }
-        if name in self.jobs:
-            if request != self.inputs(self.jobs[name]):
-                raise WorkflowError("That name is bound to a different request. Choose a new name.")
-            return self._step(name)
-
-        if len(self.jobs) >= self.limits.branches or self.reserved() + max_tokens > self.limits.tokens:
-            raise WorkflowError("Session branch or token budget exceeded.")
-        service = check_service(self.client, self.profile)
-        mode = "ask" if source == "base" else "append_user"
-        check = self.client.text_context_preflight(head, mode, content, max_tokens)
-        if any(
-            check[key] != self.profile[key] for key in ("model_contract_id", "execution_profile_id")
-        ):
-            raise WorkflowError("PCC preflight has a different model binding.")
-        if not check["fits"]:
-            raise WorkflowError(
-                f"Only {check['available_output_tokens']} output tokens fit this context."
-            )
-        if images:
-            if not service["features"].get("images", {}).get("enabled"):
-                raise WorkflowError("The selected PCC service does not support image input.")
-            # Each placement needs at least one position. PCC checks the real
-            # grids, separators and remaining output before committing the fork.
-            if check["available_output_tokens"] < max_tokens + len(ids):
-                raise WorkflowError("No room for the images and requested output.")
-            self.upload(self.client.image_namespace(head), images, ids)
-        slot = f"slot-{len(self.jobs)}"
-        job = "job-" + name
-        call = CallSpec(
-            job,
-            "attempt-job-" + name,
-            "job",
-            "FLOW",
-            self.put(("workflows.fork", 1)),
-            self.put(request),
-            ResultContract("Answer", "record"),
+        check_text(prompt)
+        if name == "base" or name in self.findings:
+            raise WorkflowError("Choose an unused fork name.")
+        if type(max_tokens) is not int or not 1 <= max_tokens <= 16384:
+            raise WorkflowError("Invalid output allowance.")
+        refs = normalize(evidence)
+        content = with_evidence(self, prompt, source, refs)
+        req = dict(
+            source=source,
+            head=self.parent(source),
+            prompt=prompt,
+            max_tokens=max_tokens,
+            evidence=refs,
+            content=content,
+            image_ids=image_ids(images, self.image_policy() if images else None),
         )
-        self.kernel.spawn(slot, expected_epoch=0, calls=(call,), next_pc=1)
-        self.jobs[name] = job
-        return self._step(name)
-
-    def _step(self, name):
-        k = self.kernel
-        job = self.jobs[name]
-        request = self.inputs(job)
-        parent = BranchHead.parse(request["head"])
-        frame = k.frame(job)
-        if frame["epoch"] == 0:
-            call = fork_call(
-                k,
-                self.adapter,
-                child_id="fork-" + name,
-                attempt_id="copy-" + name,
-                slot="fork",
-                source=parent,
-                snapshot=parent.tip,
-                name=self.id + "-" + name,
-            )
-            k.spawn(job, expected_epoch=0, calls=(call,), next_pc=1)
-        if k.frame(job)["epoch"] == 1:
-            forked = dispatch_fork(k, self.adapter, "fork-" + name)
-            k.resume(job, 1)
-            plan = self.adapter.freeze(
-                BranchHead.parse(forked["branch"]),
-                mode="ask" if request["source"] == "base" else "append_user",
-                content=request["content"],
-                request_tokens=self.limits.chunk,
-                max_requests=64,
-                max_output_tokens=request["max_tokens"],
-                max_result_bytes=65536,
-                context_preflight=not request["image_ids"],
-            )
-            admit_model(
-                k,
-                self.adapter,
-                job,
-                expected_epoch=1,
-                child_id="model-" + name,
-                attempt_id="answer-" + name,
-                slot="answer",
-                next_pc=2,
-                plan=plan,
-            )
-        if k.frame(job)["state"] != "Closed":
-            while True:
-                step = step_model(k, self.adapter, "model-" + name)
-                if step.status == "budget_exhausted":
-                    return self.describe(name)
-                if step.status == "complete":
-                    break
-                if step.status != "partial":
-                    raise WorkflowError("Unexpected BranchWrite model state.")
-            k.resume(job, 2)
-            answer = k.slot_value(job, 2, "answer")
-            head = BranchHead.parse(answer["native_receipt"])
-            k.finish(
-                job,
-                {"head": asdict(head), "text": answer["text"]},
-                provenance=tuple(
-                    Artifact(*k.frame(prefix + name)["result"]) for prefix in ("fork-", "model-")
-                ),
-            )
-        slot = frame["parent"]
-        if k.frame(slot)["state"] != "Closed":
-            k.resume(slot, 1)
-            k.finish(slot, {"name": name}, provenance=(Artifact(*k.frame(job)["result"]),))
+        if name in self.jobs:
+            if self.inputs(self.jobs[name]) != req:
+                raise WorkflowError("That name is bound to different inputs.")
+        else:
+            if (
+                len(self.jobs) >= self.limits.branches
+                or self.reserved() + max_tokens > self.limits.tokens
+            ):
+                raise WorkflowError("Session branch or token budget exceeded.")
+            self._insert(name, req)
+        self._drive(self.jobs[name], images)
         return self.describe(name, include_text=True)
+
+    def _drive(self, name, images=()):
+        from .live import exchange, reference, verify
+
+        row = self._node(name)
+        if row is None:
+            raise WorkflowError("Unknown turn. Prepare the base first.")
+        if row["result"]:
+            return
+        if self.offline:
+            raise WorkflowError("Cannot generate offline.")
+        req = self.inputs(name)
+        model = self.profile["model"]
+        parent = req.get("head")
+        limit = req["max_tokens"]
+        payload = dict(model=model, max_tokens=limit)
+
+        def ready(event):
+            thread = str(UUID(event["thread"]))
+            if event["model"] != model or parent and thread == parent["thread"]:
+                raise WorkflowError("Qcodex did not open a distinct branch on the selected model.")
+            # Only once SQLite commits this binding may the helper issue turn/start.
+            updated = self.db.execute(
+                "UPDATE nodes SET thread=? WHERE name=? AND thread IS NULL", (thread, name)
+            )
+            if updated.rowcount != 1:
+                raise WorkflowError("A turn is already bound to this branch.")
+            return thread
+
+        def started(event):
+            ref = reference(event["thread"], event["turn"])
+            updated = self.db.execute(
+                "UPDATE nodes SET turn=? WHERE name=? AND thread=? AND turn IS NULL",
+                (ref["turn"], name, ref["thread"]),
+            )
+            if updated.rowcount != 1:
+                raise WorkflowError("Qcodex started a different thread or turn.")
+
+        if row["thread"]:
+            if not row["turn"]:
+                raise WorkflowError(
+                    "Lost the start acknowledgement. This request will not be resubmitted."
+                )
+            payload.update(action="read", thread=row["thread"], turn=row["turn"])
+            reply = asyncio.run(
+                exchange(self.state, payload, ready, started, data_home=self.get("data_home"))
+            )
+        else:
+            if image_ids(images, self.image_policy() if images else None) != req["image_ids"]:
+                raise WorkflowError("Supply the original images again to start this operation.")
+            prompt = (
+                req["content"]
+                if parent
+                else (
+                    "Shared reference for later questions. Acknowledge with READY only.\n\n"
+                    + req["context"]
+                )
+            )
+            with tempfile.TemporaryDirectory(dir=self.state) as folder:
+                paths = []
+                for digest, raw in zip(req["image_ids"], images, strict=True):
+                    path = Path(folder) / (digest + (".png" if raw.startswith(b"\x89PNG") else ".jpg"))
+                    if not path.exists():
+                        path.write_bytes(raw)
+                    paths.append(str(path))
+                payload.update(action="run", parent=parent, prompt=prompt, images=paths)
+                reply = asyncio.run(
+                    exchange(self.state, payload, ready, started, data_home=self.get("data_home"))
+                )
+        row = self._node(name)
+        record = verify(reply, reference(row["thread"], row["turn"]), model, limit)
+        self.db.execute(
+            "UPDATE nodes SET result=? WHERE name=? AND result IS NULL", (json.dumps(record), name)
+        )
+
+    def _base(self):
+        row = self._node("base")
+        if row is None:
+            return dict(status="unprepared")
+        if not row["result"]:
+            return dict(status="pending", thread=row["thread"], turn=row["turn"])
+        record = self._record("base")
+        if record.get("anchored"):
+            return dict(status="ready", name="base", head=record["head"], anchored=True, image_ids=[])
+        if record.get("failed"):
+            return dict(
+                status="failed",
+                name="base",
+                head=record["head"],
+                usage=record["usage"],
+                error=record["failed"],
+            )
+        return dict(
+            status="ready",
+            name="base",
+            head=record["head"],
+            usage=record["usage"],
+            image_ids=self.inputs("base")["image_ids"],
+        )
 
     def describe(self, name, *, include_text=False):
         if name not in self.jobs:
             raise WorkflowError("Unknown fork name.")
-        k = self.kernel
-        job = self.jobs[name]
-        request = self.inputs(job)
-        summary = {
-            "name": name,
-            "source": request["source"],
-            "evidence": request["evidence"],
-            "image_ids": request["image_ids"],
-            "source_snapshot": request["head"]["tip"],
-            "max_tokens": request["max_tokens"],
-            "consumed_tokens": 0,
-            "operations": [],
-            "status": "pending",
-        }
-        children = [f for f in k.frames() if f["parent"] in (job, "model-" + name)]
-        for child in children:
-            if not child["dispatch"]:
-                continue
-            op = child["dispatch"][0]
-            summary["operations"].append(op)
-            if child["state"] != "Closed":
-                summary["unresolved"] = op
-            elif child["contract"][0] == "COWNativeReceipt":
-                response = self.result(child["id"])["response"]
-                payload = json.loads(self.log.read_artifact(Artifact(*response)))
-                summary["consumed_tokens"] += len(payload["answer"]["tokens"])
-        if k.frame(job)["state"] == "Closed":
-            answer = self.result(job)
-            summary.update(status="complete", head=answer["head"])
-            if include_text:
-                summary["text"] = answer["text"]
-        elif (
-            summary["consumed_tokens"] >= request["max_tokens"]
-            or len(summary["operations"]) >= 65
-            and "unresolved" not in summary
-        ):
-            summary["status"] = "budget_exhausted"
+        req = self.inputs(name)
+        row = self._node(name)
+        summary = dict(
+            name=name,
+            status="pending",
+            source=req["source"],
+            source_turn=req["head"],
+            image_ids=req["image_ids"],
+            evidence=req["evidence"],
+            max_tokens=req["max_tokens"],
+            consumed_tokens=0,
+        )
+        if row["result"]:
+            item = self._record(name)
+            summary.update(
+                status="complete",
+                head=item["head"],
+                usage=item["usage"],
+                consumed_tokens=item["usage"]["accepted"],
+            )
+            if item.get("failed"):
+                summary.update(status="failed", error=item["failed"])
+            elif include_text:
+                summary["text"] = item["text"]
+        else:
+            summary.update(thread=row["thread"], turn=row["turn"])
         return summary
 
     def status(self, name=None):
+        if name in self.findings:
+            return self.findings[name]
         if name is not None:
-            return self.describe(name, include_text=True)
-        base = {"status": "unprepared"}
-        if self.kernel.frames() and self.kernel.frame("run")["epoch"]:
-            frame = self.kernel.frame("base")
-            if frame["state"] == "Closed":
-                base = {"status": "ready", **self.result("base")}
-            else:
-                base = {
-                    "status": "pending",
-                    "operation_id": self.id + ("-context" if frame["dispatch"] else "-namespace"),
-                }
-        advice = next((f for f in self.kernel.frames() if f["id"] == "advice"), None)
-        return {
-            "qcodex_task": advice["state"] if advice else None,
-            "base": base,
-            "profile": self.profile,
-            "limits": asdict(self.limits),
-            "reserved_tokens": self.reserved(),
-            "forks": [self.describe(n) for n in self.jobs],
+            return self._base() if name == "base" else self.describe(name, include_text=True)
+        forks = [self.describe(n) for n in self.jobs]
+        base = self._base()
+        totals = {
+            f: sum(row["usage"][f] for row in [base, *forks] if "usage" in row)
+            for f in ("cc", "accepted", "evaluated", "reused_tokens")
         }
+        advice = "Closed" if self.get("advice_result") else "Waiting" if self.get("advice") else None
+        return dict(
+            base=base,
+            profile=self.profile,
+            limits=asdict(self.limits),
+            reserved_tokens=self.reserved(),
+            forks=forks,
+            findings=list(self.findings),
+            settled_usage=totals,
+            qcodex_task=advice,
+        )
 
     def resume(self, name):
-        """Recover only this scope's original operation. Never guess from a newer head."""
-        if name == "base":
-            if not self.kernel.frames() or not self.kernel.frame("run")["epoch"]:
-                raise WorkflowError("Prepare the base first.")
-            base = self.kernel.frame("base")
-            if base["state"] != "Closed":
-                if not base["dispatch"]:
-                    inputs = self.inputs("base")
-                    if inputs["image_ids"]:
-                        raise WorkflowError(
-                            "Supply the original images again to finish preparing the base."
-                        )
-                    return self.prepare(inputs["context"])
-                op = base["dispatch"][0]
-                self.client.reconcile_generation(op)
-                self._record_base(self.client.read_completed_generation(op), op)
-            return {"name": "base", "status": "ready", **self.result("base")}
-        current = self.describe(name, include_text=True)
-        if current["status"] == "complete":
-            return current
-        if op := current.get("unresolved"):
-            if self.client.journal.read(op) is None:
-                raise OperationIndeterminate("Original intent unavailable")
-            if self.kernel.frame("fork-" + name)["state"] != "Closed":
-                if not self.client.recover(op).durable:
-                    raise OperationIndeterminate("Original fork is unsettled")
-            else:
-                self.client.reconcile_generation(op)
-        return self._step(name)
+        self._drive(name)
+        return self.status(name)

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from peer import vision_peer
+from peer import peer
 from test_graph import png
 
 from workflows.images import partitions
@@ -14,7 +14,7 @@ from workflows.vision import check_models, validate_catalog
 class PolicyTests(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(vision_peer(self.folder))
+        self.enterContext(peer(self.folder))
         self.run_state = self.enterContext(open_run(self.folder / "state", Limits()))
         self.policy = self.run_state.image_policy()
 
@@ -65,7 +65,7 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "another model"):
             check_models(catalog, [("a", report)])
 
-    def test_many_placements_and_order_on_the_native_http_route(self):
+    def test_many_placements_and_order_in_one_qcodex_turn(self):
         images = [png(1), png(2)] * 128 + [png(3)]
         base = self.run_state.prepare("Count the panels.", images)
         self.assertEqual(len(base["image_ids"]), 257)

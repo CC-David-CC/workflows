@@ -1,1 +1,1 @@
-"""One agent, BranchWrite workflows, and PCC-owned continuations."""
+"""Explore PCC-backed Qcodex threads and bring selected evidence to another context."""

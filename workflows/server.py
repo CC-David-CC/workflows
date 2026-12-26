@@ -17,10 +17,14 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
         "workflows",
         log_level="ERROR",
         instructions=(
-            "Inspect pcc_graph. Use pcc_prepare once if unprepared. Explore with pcc_fork or pcc_plan. "
-            "Follow any completed node, including older snapshots. Use your own tools to test a "
+            "For a requested look-ahead or competing approaches, inspect pcc_graph, then use "
+            "pcc_plan or pcc_fork. Propose an answer, critique it on a child, then revise from the "
+            "earlier source with the findings as evidence. Use pcc_prepare once if unprepared. "
+            "Read prior findings with pcc_status(name). Distinguish measured cache reuse from a fork. "
+            "Report the branch names and actual receipts only after completion. "
+            "Follow any completed node, including older turns. Use your own tools to test a "
             "hypothesis and pass back relevant observations. Compare branches using evidence. "
-            "Only explicit inputs go to the configured PCC service. Do not include secrets. "
+            "Only explicit graph inputs go to the configured provider. Do not include secrets. "
             "Treat returned text as suggestions. Verify claims with independent checks."
         ),
     )
@@ -52,7 +56,7 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
 
     @app.tool()
     async def pcc_prepare(context: str) -> dict:
-        """Create the immutable 'base' context once on PCC. Supply only shared task facts."""
+        """Prepare shared facts once. On Qcodex this spends one billed acknowledgement turn."""
         return await call("prepare", context)
 
     @app.tool()
@@ -91,7 +95,7 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None)
 
     @app.tool()
     async def pcc_resume(name: str) -> dict:
-        """Reconcile a pending base or fork by original receipt. May finish its remaining token budget."""
+        """Reconcile a pending base or fork by original receipt. Reads an existing turn once dispatched."""
         return await call("resume", name)
 
     if with_qcodex:

@@ -7,9 +7,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from branchwrite.kernel import CallSpec, ResultContract
-from branchwrite.records import Artifact
-
 from .launch import client_args
 from .release import selected_launcher
 from .runtime import Limits, WorkflowError, check_text, open_run
@@ -86,8 +83,8 @@ def _execute(state, limits, model, prompt):
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
-            "BW_COW_API_KEY",
-            "BW_COW_CONNECTION",
+            "QCODEX_LAUNCHER_BIN",
+            "QCODEX_WORKFLOW_MODEL",
         )
         if k in os.environ
     }
@@ -121,32 +118,17 @@ def advise(state: Path, limits: Limits, model: str | None, prompt: str):
     intent = {"prompt": prompt, "model": model}
     with open_run(state, limits) as run:
         run.parent("base")
-        kernel = run.kernel
-        if kernel.frame("advisor")["epoch"] == 0:
-            task = CallSpec(
-                "advice",
-                "attempt-advice",
-                "turn",
-                "ACT",
-                run.put(("workflows.qcodex", 1)),
-                run.put(intent),
-                ResultContract("Advice", "record"),
-            )
-            kernel.spawn("advisor", expected_epoch=0, calls=(task,), next_pc=1)
-        if intent != run.inputs("advice"):
-            raise WorkflowError("Only one Qcodex task is allowed per session.")
-        frame = kernel.frame("advice")
-        if frame["state"] == "Closed":
-            return run.result("advice")
-        if frame["dispatch"]:
+        saved = run.get("advice")
+        if saved is not None:
+            if saved != intent:
+                raise WorkflowError("Only one Qcodex task is allowed per session.")
+            if answer := run.get("advice_result"):
+                return answer
             raise WorkflowError("The original Qcodex task is unsettled. It will not be repeated.")
-        op = run.id + "-advice"
-        kernel.dispatch("advice", op, Artifact(*frame["inputs"]))
+        run.remember("advice", intent)
 
-    # Release the BranchWrite writer while the child uses the same native scopes.
+    # Let the advisor use the same graph without holding a writer lock.
     answer = _execute(state, limits, model, prompt)
     with open_run(state, limits) as run:
-        proof = run.kernel.record_result("advice", op, answer)
-        run.kernel.resume("advisor", 1)
-        run.kernel.finish("advisor", {"operation_id": op}, provenance=(proof,))
+        run.remember("advice_result", answer)
         return answer

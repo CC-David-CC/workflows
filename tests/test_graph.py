@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from peer import peer, vision_peer
+from peer import peer
 from PIL import Image
 
 from workflows.graph import graph
@@ -41,12 +41,12 @@ class GraphTests(unittest.TestCase):
             )
             results = plan.execute(run)
             self.assertEqual(results["status"], "complete")
-            self.assertEqual(run.status("other")["source_snapshot"], a["head"]["tip"])
-            self.assertIn(b'"name": "deep"', bytes(trace[-2][1]))
-            self.assertNotIn(b"Alternate", bytes(trace[-2][1]))
+            self.assertEqual(run.status("other")["source_turn"], a["head"])
+            self.assertIn(b'"name": "deep"', trace[-2]["prompt"].encode())
+            self.assertNotIn(b"Alternate", trace[-2]["prompt"].encode())
             self.assertEqual(len(trace), 5)
         with open_run(self.state, Limits()) as run:
-            with patch.object(run.client.transport, "request", side_effect=AssertionError):
+            with patch("workflows.live.exchange", side_effect=AssertionError):
                 self.assertEqual(plan.execute(run), results)
                 self.assertEqual(len(graph(run)["edges"]), 6)
                 view = graph(run, "choice")
@@ -61,7 +61,7 @@ class GraphTests(unittest.TestCase):
                     run.fork("invalid", "Bad", "deep", evidence=["deep"])
 
     def test_images_are_prepared_once_across_siblings_and_restart(self):
-        encoder = self.enterContext(vision_peer(self.root))
+        encoder = self.enterContext(peer(self.root))
         images = [png(1), png(2)]
         with open_run(self.state, Limits()) as run:
             with self.assertRaises(WorkflowError):
@@ -72,7 +72,7 @@ class GraphTests(unittest.TestCase):
             for name in ("angle", "label"):
                 result = run.fork(name, "Review", max_tokens=5)
                 self.assertEqual(result["status"], "complete")
-                self.assertEqual(result["source_snapshot"], base["head"]["tip"])
+                self.assertEqual(result["source_turn"], base["head"])
         with open_run(self.state, Limits()) as run:
             self.assertEqual(run.prepare("CAD", images), base)
             with self.assertRaises(WorkflowError):
@@ -80,7 +80,7 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(len(encoder.calls), 2)
 
     def test_default_gallery_fits_more_than_eight_in_one_request(self):
-        encoder = self.enterContext(vision_peer(self.root))
+        encoder = self.enterContext(peer(self.root))
         paths = [self.root / f"{i}.png" for i in range(17)]
         for i, path in enumerate(paths):
             path.write_bytes(png(i))
@@ -91,7 +91,7 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(len(encoder.calls), 17)
 
     def test_nine_images_and_followup_on_the_combined_prefix(self):
-        encoder = self.enterContext(vision_peer(self.root))
+        encoder = self.enterContext(peer(self.root))
         paths = [self.root / f"{i}.png" for i in range(9)]
         for i, path in enumerate(paths):
             path.write_bytes(png(i))
@@ -101,7 +101,7 @@ class GraphTests(unittest.TestCase):
             self.assertEqual([len(g["image_ids"]) for g in result["groups"]], [8, 1])
             self.assertEqual(len(encoder.calls), 9)
             one, two = result["groups"]
-            self.assertEqual(two["source_snapshot"], one["head"]["tip"])
+            self.assertEqual(two["source_turn"], one["head"])
             run.fork("check", "Consider these views", "images-2", max_tokens=8)
             self.assertEqual(
                 gallery(run, paths, "Which view?", context="CAD review", batch_size=8, chain=True),
@@ -113,16 +113,6 @@ class GraphTests(unittest.TestCase):
                 gallery(run, paths, "Which view?", context="CAD review", batch_size=8, chain=True)
 
     def test_take_only_selected_passages_back_to_an_earlier_snapshot(self):
-        from serve.test_cow_presentation_flow import ByteTokenizer
-
-        original = ByteTokenizer.token_bytes
-
-        def piece(self, token):
-            if token == 260:
-                return "First fact. Omit this private line. Last fact. Δ".encode()
-            return original(self, token)
-
-        self.enterContext(patch.object(ByteTokenizer, "token_bytes", piece))
         trace = self.enterContext(peer(self.root))
         with open_run(self.state, Limits()) as run:
             run.prepare("Shared")
@@ -142,8 +132,8 @@ class GraphTests(unittest.TestCase):
                 evidence=[dict(name="discovery", quotes=quotes)],
             )
             result = run.fork(**request)
-            self.assertEqual(result["source_snapshot"], early["head"]["tip"])
-            actual = bytes(trace[-1][1]).decode()
+            self.assertEqual(result["source_turn"], early["head"])
+            actual = trace[-1]["prompt"]
             for phrase in quotes:
                 self.assertIn(phrase, actual)
             self.assertNotIn("private", actual)
@@ -157,7 +147,7 @@ class GraphTests(unittest.TestCase):
 
         if os.environ.get("WORKFLOWS_TEST_200") != "1":
             self.skipTest("Set WORKFLOWS_TEST_200=1 for 25 chained batches")
-        encoder = self.enterContext(vision_peer(self.root))
+        encoder = self.enterContext(peer(self.root))
         paths = [self.root / f"frame-{i}.png" for i in range(200)]
         for i, path in enumerate(paths):
             path.write_bytes(png(i))

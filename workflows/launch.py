@@ -70,7 +70,7 @@ def client_args(
         + json.dumps(sys.executable, ensure_ascii=False)
         + ",args="
         + json.dumps(mcp_args, ensure_ascii=False)
-        + ',env_vars=["BW_COW_API_KEY","BW_COW_CONNECTION","XDG_CONFIG_HOME","XDG_DATA_HOME"]'
+        + ',env_vars=["XDG_CONFIG_HOME","XDG_DATA_HOME","QCODEX_WORKFLOW_MODEL","QCODEX_LAUNCHER_BIN"]'
         + ",startup_timeout_sec=30,tool_timeout_sec=1800,required=true"
         + approvals
         + "}"

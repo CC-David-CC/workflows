@@ -4,7 +4,7 @@ Qwen4 and NemoChonk accept ordered PNG and JPEG images. A request can contain hu
 
 ## Check the selected service
 
-Run `workflows check-models` to read the Qcodex catalog without starting inference. In Qcodex use `/workers` for the advertised per-image and request limits. For a direct BranchWrite connection, `workflows doctor` reads the selected PCC service's `limits.image_policy`. A legacy service may omit the policy or still enforce an older limit.
+Run `workflows check-models` to read the Qcodex catalog without starting inference. In Qcodex use `/workers` for the advertised per-image and request limits. The command `workflows doctor` reads the selected Qcodex worker's effective policy. Both checks use the same login as ordinary chat.
 
 [PCC defines the defaults](https://github.com/CC-David-CC/Private_Context_COW/blob/cb9ab527c77c1c3c6573d606e6cce05dcd8f8267/experimental/branching_context/src/context_time_travel/vision_policy.py). A worker can have a smaller encoder or context. A gateway can enforce a smaller transport or memory budget. Clients read the effective limits and the serving stack makes the final admission decision.
 
@@ -17,7 +17,7 @@ Run `workflows check-models` to read the Qcodex catalog without starting inferen
 | Decoded memory across the request | 512 MiB |
 | WebOS JSON body, including base64 and conversation history | 128 MiB |
 
-Each placement counts, even when its bytes have already been uploaded. The memory check charges four bytes per pixel after rounding both dimensions up to multiples of 32. Direct PCC uploads are separate from the ordered image IDs. PCC checks their base64-equivalent byte budget and BranchWrite also bounds the serialized model input containing the IDs and text to 262,144 bytes. File safety limits, store space, runtime memory and model capacity still apply.
+Each placement counts even for repeated bytes. The memory check charges four bytes per pixel after rounding both dimensions up to multiples of 32. The gallery preflight includes the image data's base64 cost. Allow headroom for the rest of the serialized request. The gateway enforces the complete body size.
 
 ## How many images fit?
 
@@ -29,7 +29,9 @@ In a live check, both routes accepted 257 placements of a repeated 28 × 28 thum
 
 ## Attach images to a graph
 
-Load the files once and ask for two reviews from `base`. Only the local caller can select files. The MCP tools accept text, names and quotes. The client uploads bytes into the pinned PCC namespace and verifies the returned content identities.
+Workflows stages host-selected files for Qcodex as ordered local images and records the SHA-256 digest of each input. Only the local caller can select files. The MCP tools accept text, names and quotes. Graph children inherit the parent conversation including earlier images. Qcodex and the serving stack can resize the inputs.
+
+Both live Qcodex workers accepted 257 thumbnail placements in a single gallery turn during the integration check. This checked admission and settled usage. Image understanding requires a separate task with known answers.
 
 ```bash
 state=$(mktemp -d)
@@ -50,11 +52,11 @@ workflows gallery --state "$state" --branches 32 --tokens 24576 \
 workflows graph --state "$state"
 ```
 
-Use `--chain` for a continuous sequence. Each group starts at the previous completed snapshot, so earlier images consume context. A chained gallery stops on an incomplete answer. Earlier checkpoints remain available. Keep the files, order and group boundaries the same when resuming. Reserve some of the run's fork and output allowance for later questions.
+Use `--chain` for a continuous sequence. Each group starts at the previous completed turn, so earlier images consume context. A chained gallery stops on an incomplete answer. Earlier checkpoints remain available. Keep the files, order and group boundaries the same when resuming. Reserve some of the run's fork and output allowance for later questions.
 
 ## Swap a worker
 
-1. Deploy the same [PCC policy revision](https://github.com/CC-David-CC/Private_Context_COW/tree/qwen4/4k-image-default) to the gateway and workers. Rebuild the native reader and refresh the encoder profile and BranchWrite binding as described in the [upgrade instructions](https://github.com/CC-David-CC/Private_Context_COW/blob/cb9ab527c77c1c3c6573d606e6cce05dcd8f8267/docs/PCC-INTERFACE-CHANGELOG.md#image-admission-policy-v1). Existing profiles can retain a lower limit.
+1. Deploy the same [PCC policy revision](https://github.com/CC-David-CC/Private_Context_COW/tree/qwen4/4k-image-default) to the gateway and workers. Rebuild the native reader and refresh the encoder profile and catalog as described in the [upgrade instructions](https://github.com/CC-David-CC/Private_Context_COW/blob/cb9ab527c77c1c3c6573d606e6cce05dcd8f8267/docs/PCC-INTERFACE-CHANGELOG.md#image-admission-policy-v1). Existing profiles can retain a lower limit.
 2. Capture the model catalog and a separate JSON report from the replacement worker. A report can contain `image_policy` at the top level or under `limits`, as in the PCC capabilities response. For an external encoder check its running token ceiling as well.
 3. Compare the two before routing traffic. Repeat `--worker-report` for each worker. Omit `--catalog` to read the current Qcodex catalog.
 

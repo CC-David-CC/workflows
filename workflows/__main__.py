@@ -13,7 +13,7 @@ from .graph import graph, selected
 from .images import gallery, originals
 from .launch import launch
 from .plan import Plan
-from .runtime import Limits, WorkflowError, check_service, connect, open_run
+from .runtime import Limits, WorkflowError, open_run
 
 EXISTING = {"status", "resume", "graph", "fork"}
 
@@ -24,9 +24,10 @@ def parser():
     for name, help_text in {
         "codex": "Launch Codex with native PCC tools and a Qcodex advisor",
         "qcodex": "Launch Qcodex with native PCC tools",
-        "run": "Execute a JSON plan directly on PCC",
+        "run": "Execute a JSON plan using Qcodex forks",
         "prepare": "Create one shared PCC context with optional images",
         "fork": "Continue a node or bring selected evidence back to an earlier point",
+        "ahead": "Run a proposal, a critique, then a revision from the earlier context",
         "gallery": "Review images in groups within the image budget",
         "graph": "Browse saved context and evidence links offline",
         "serve": "Serve tools over MCP stdio",
@@ -54,22 +55,29 @@ def parser():
         cmd.add_argument(
             "--state",
             type=Path,
-            required=name in EXISTING,
             help="Private state directory. Defaults to a new local run.",
         )
+        cmd.add_argument("--graph", help="Reuse a named private graph in this or a later chat")
         if name not in EXISTING:
             cmd.add_argument("--branches", type=int, help="Maximum number of forks, default 12")
             cmd.add_argument(
                 "--tokens", type=int, help="Aggregate reserved PCC output tokens, default 16384"
             )
-            cmd.add_argument("--chunk", type=int, help="PCC generation request size, default 512")
+            cmd.add_argument(
+                "--chunk", type=int, help="Output allowance for the base acknowledgement, default 512"
+            )
         if name in ("codex", "serve"):
             if name == "codex":
+                cmd.add_argument(
+                    "--single-agent",
+                    action="store_true",
+                    help="Disable Codex subagents and the optional Qcodex advisor for this launch",
+                )
                 cmd.add_argument(
                     "--no-qcodex",
                     action="store_false",
                     dest="with_qcodex",
-                    help="Expose only single-agent PCC tools",
+                    help="Omit the optional Qcodex advisor",
                 )
             else:
                 cmd.add_argument("--with-qcodex", action="store_true", help="Allow one Qcodex turn")
@@ -91,6 +99,11 @@ def parser():
             cmd.add_argument("args", nargs=argparse.REMAINDER, help="Pass client arguments after --")
         elif name == "run":
             cmd.add_argument("plan", type=Path)
+        elif name == "ahead":
+            cmd.add_argument("name")
+            cmd.add_argument("prompt")
+            cmd.add_argument("--from", dest="source", default="base")
+            cmd.add_argument("--max-tokens", type=int, default=3072)
         elif name == "gallery":
             cmd.add_argument("paths", nargs="+", type=Path)
             cmd.add_argument("--context", help="Shared context for a new gallery")
@@ -125,7 +138,9 @@ def parser():
 
 
 def new_state():
-    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "workflows"
+    root = (
+        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "workflows" / "graphs"
+    )
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     return Path(tempfile.mkdtemp(prefix="run-", dir=root)).absolute()
 
@@ -137,12 +152,23 @@ def run(args):
 
         return check_models(args.catalog, args.worker_report or ())
     if cmd == "doctor":
-        with tempfile.TemporaryDirectory() as temp:
-            return check_service(*connect(Path(temp)))
+        from .live import info
+
+        return info()
+    if args.graph is not None:
+        from .runtime import check_name
+
+        check_name(args.graph)
+        if args.state:
+            raise WorkflowError("Choose a named graph or a state directory.")
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        args.state = root / "workflows" / "graphs" / args.graph
+    if cmd in EXISTING and not args.state:
+        raise WorkflowError("Select the existing run with --graph or --state.")
     state = args.state.expanduser().absolute() if args.state else new_state()
-    exists = (state / "ledger/events.bwl").is_file()
+    exists = (state / "graph.sqlite3").is_file()
     if cmd in EXISTING and not exists:
-        raise WorkflowError("No workflow ledger in the specified state directory.")
+        raise WorkflowError("No graph in the specified state directory.")
     if cmd in ("graph", "status"):
         with open_run(state, offline=True) as session:
             if cmd == "status":
@@ -167,6 +193,8 @@ def run(args):
         with_qcodex=getattr(args, "with_qcodex", False),
         qcodex_model=getattr(args, "qcodex_model", None),
     )
+    if cmd == "codex" and args.single_agent:
+        options["with_qcodex"] = False
     if options["qcodex_model"] and not options["with_qcodex"]:
         raise WorkflowError("The selected mode does not include the Qcodex advisor.")
     print(f"Workflows state {state}", file=sys.stderr, flush=True)
@@ -175,13 +203,23 @@ def run(args):
 
         return server(state, limits, **options).run(transport="stdio")
     if cmd in ("codex", "qcodex"):
+        tail = args.args[1:] if args.args[:1] == ["--"] else args.args
+        if cmd == "codex" and args.single_agent:
+            tail = ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false", *tail]
+        if cmd == "qcodex":
+            for i, arg in enumerate(tail):
+                if arg in ("-m", "--model") and i + 1 < len(tail):
+                    os.environ["QCODEX_WORKFLOW_MODEL"] = tail[i + 1]
+                    break
+                if arg.startswith("--model="):
+                    os.environ["QCODEX_WORKFLOW_MODEL"] = arg.split("=", 1)[1]
+                    break
         if args.context is not None or args.image:
             with open_run(state, limits) as session:
                 session.prepare(
                     args.context or "Review the attached reference images.",
                     originals(args.image, session),
                 )
-        tail = args.args[1:] if args.args[:1] == ["--"] else args.args
         return launch(cmd, tail, state, limits, allow_pcc=args.allow_pcc, **options)
     with open_run(state, limits) as session:
         if cmd == "run":
@@ -199,6 +237,10 @@ def run(args):
                 selected(args.evidence, args.quote),
                 images=originals(args.image, session),
             )
+        if cmd == "ahead":
+            from .ahead import ahead
+
+            return ahead(session, args.name, args.prompt, args.source, max_tokens=args.max_tokens)
         if cmd == "gallery":
             return gallery(
                 session,
@@ -228,7 +270,13 @@ def main():
         result = run(args)
         if result is not None:
             print(json.dumps(result, ensure_ascii=True, indent=2))
-            if result.get("status") in {"fail", "unavailable", "incomplete", "budget_exhausted"}:
+            if result.get("status") in {
+                "fail",
+                "failed",
+                "unavailable",
+                "incomplete",
+                "budget_exhausted",
+            }:
                 return 1
         return 0
     except (WorkflowError, FileNotFoundError, FileExistsError) as exc:
@@ -237,7 +285,7 @@ def main():
         print(exc.json(include_input=False, include_context=False), file=sys.stderr)
     except Exception as exc:
         print(
-            f"workflows error — {type(exc).__name__}. Check the BranchWrite connection "
+            f"workflows error — {type(exc).__name__}. Check the Qcodex connection "
             "and inspect the original run before retrying.",
             file=sys.stderr,
         )

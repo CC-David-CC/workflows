@@ -1,198 +1,139 @@
-"""Run the public PCC HTTP service with its CPU-only deterministic FlowModel."""
+"""A real stdio peer for Qcodex's ready/started/complete workflow protocol."""
 
+import hashlib
 import json
 import os
-import threading
+import sys
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
-
-from context_time_travel.coordinator import ContextCoordinator
-from context_time_travel.pools import PoolConfig
-from serve.cow_adapter import CowAdapter
-from serve.cow_http import make_server
-from serve.cow_text_adapter import CowTextAdapter
-from serve.cow_workspace import CowWorkspace
-from serve.test_cow_presentation_flow import (
-    ByteTokenizer,
-    FlowModel,
-    append_initial_user_suffix,
-    append_user_suffix,
-    encode,
-    initial_root_mode,
-    render,
-)
+from uuid import uuid4
 
 
-class AnswerModel(FlowModel):
-    def run_greedy_request(self, sid, ids, count, *, stream, **kwargs):
-        state = self.store.get_snapshot(sid)["controller"]
-        if state["status"] == "active":
-            tokens = (258, 299)
-        elif state["status"] == "stopped":
-            tokens = (260, 299)
+def send(event, **row):
+    print(json.dumps(dict(event=event, **row)), flush=True)
+
+
+def serve(root):
+    assert sys.argv[1:] == ["--workflow-turn"]
+    request = json.loads(sys.stdin.readline())
+    action = request["action"]
+    model = request.get("model") or "model-a"
+    if action == "info":
+        send(
+            "info",
+            model=model,
+            prefix_reuse=True,
+            context_tokens=800000,
+            image_policy=dict(
+                version=1,
+                max_tokens_per_image=4096,
+                max_images=None,
+                formats=["png", "jpeg"],
+                context="prompt_and_output",
+                max_image_bytes=1 << 20,
+                max_request_bytes=1 << 22,
+                max_image_pixels=1000000,
+                max_request_pixels=4000000,
+                max_decoded_bytes=1 << 24,
+            ),
+        )
+        return
+    if action in ("read", "export", "anchor"):
+        row = json.loads((root / request["thread"]).read_text())
+        if action == "anchor":
+            send("anchor", thread=request["thread"], turn=row["usage"]["turn"])
+        elif action == "export":
+            send("answer", thread=request["thread"], turn=row["usage"]["turn"], text=row["text"])
         else:
-            tokens = (257, 299)
-        self.plans[stream] = tokens
-        return super().run_greedy_request(sid, ids, count, stream=stream, **kwargs)
+            assert request["turn"] == row["usage"]["turn"]
+            send("complete", **row)
+        return
+    assert action == "run"
+    thread, turn = str(uuid4()), str(uuid4())
+    send("ready", thread=thread, model=model)
+    assert sys.stdin.readline().strip() == thread
+    prompt = request["prompt"]
+    images = [hashlib.sha256(Path(i).read_bytes()).hexdigest() for i in request["images"]]
+    parent = request["parent"]
+    depth = 0
+    if parent:
+        old = json.loads((root / parent["thread"]).read_text())
+        assert old["usage"]["turn"] == parent["turn"]
+        depth = old["depth"] + 1
+    with (root / "requests").open("a") as trace:
+        print(
+            json.dumps(dict(prompt=prompt, images=images, parent=parent, thread=thread, turn=turn)),
+            file=trace,
+        )
+    if prompt == "drop start":
+        return
+    send("started", thread=thread, turn=turn)
+    answer = "READY" if not parent else "hi" if depth == 1 else "next"
+    if prompt == "Readout":
+        answer = "First fact. Omit this private line. Last fact. Δ"
+    usage = dict(
+        workers=[model],
+        thread=thread,
+        turn=turn,
+        requests=1,
+        completed=1,
+        evaluated=4,
+        resident=6 if parent else 0,
+        local_disk=0,
+        host_ram=0,
+        cc=20,
+        accepted=1,
+    )
+    row = dict(text=answer, usage=usage, depth=depth)
+    if prompt == "exhaust":
+        usage["accepted"] = request["max_tokens"]
+        row.update(text=None, failed="output_limit")
+    (root / thread).write_text(json.dumps(row))
+    if prompt == "drop completion":
+        return
+    if prompt == "mismatch":
+        usage["turn"] = str(uuid4())
+    if prompt == "different worker":
+        usage["workers"] = ["model-b"]
+    if prompt == "overspend":
+        usage["accepted"] = request["max_tokens"] + 1
+    send("complete", **row)
+
+
+class Trace:
+    def __init__(self, path):
+        self.path = path
+
+    @property
+    def rows(self):
+        return (
+            [json.loads(line) for line in self.path.read_text().splitlines()]
+            if self.path.exists()
+            else []
+        )
+
+    @property
+    def calls(self):
+        return [digest for row in self.rows for digest in row["images"]]
+
+    @property
+    def forks(self):
+        return [r for r in self.rows if r["parent"]]
+
+    def __len__(self):
+        return len(self.forks)
+
+    def __getitem__(self, index):
+        return self.forks[index]
 
 
 @contextmanager
 def peer(folder):
-    store = folder / "pcc"
-    gate = threading.Event()
-    gate.set()
-    trace = []
-    info = dict(model_contract_id="a" * 64, execution_profile_id="b" * 64, eos_tokens=[299])
-
-    def factory(gpu):
-        model = AnswerModel(store, gpu, (0,), trace, gate)
-        model.profile.update(
-            model_contract_id=info["model_contract_id"],
-            execution_profile_id=info["execution_profile_id"],
-        )
-        model.profile["execution"]["capacity"] = 32768
-        model.plans = {}
-        return model
-
-    config = PoolConfig(gpus=(0,), ram_bytes=2**20, disk_bytes=2**23, min_available_bytes=0)
-    coordinator = ContextCoordinator(store, config, factory)
-    try:
-        coordinator.ready(5)
-        adapter = CowAdapter(coordinator)
-        text = CowTextAdapter(
-            adapter,
-            ByteTokenizer(),
-            render,
-            encode,
-            append_user_suffix=append_user_suffix,
-            append_initial_user_suffix=append_initial_user_suffix,
-            initial_root_mode=initial_root_mode,
-            renderer_id="b" * 64,
-        )
-        with serve(folder, coordinator, adapter, text, info):
-            yield trace
-    finally:
-        coordinator.close()
-
-
-@contextmanager
-def serve(folder, coordinator, adapter, text, info):
-    workspace = CowWorkspace(
-        coordinator.store, text.tokenizer, root_mode_resolver=text.root_mode_for_projection
+    launcher = folder / "test-launcher"
+    launcher.write_text(
+        f"#!{sys.executable} -I\n" + Path(__file__).read_text() + "\nserve(Path(__file__).parent)\n"
     )
-    key = "test-only-" + os.urandom(16).hex()
-    with make_server(
-        adapter,
-        host="127.0.0.1",
-        port=0,
-        api_key=key,
-        text_adapter=text,
-        workspace=workspace,
-        connection_info=info,
-    ) as server:
-        thread = threading.Thread(target=server.serve_forever, args=(0.03,), daemon=True)
-        thread.start()
-        try:
-            settings = folder / "connection.json"
-            settings.write_text(
-                json.dumps(
-                    dict(
-                        endpoint_url=f"http://127.0.0.1:{server.server_port}",
-                        endpoint_pin="cpu",
-                        **info,
-                    )
-                )
-            )
-            with patch.dict(os.environ, BW_COW_CONNECTION=str(settings), BW_COW_API_KEY=key):
-                yield
-        finally:
-            server.shutdown()
-            thread.join(5)
-
-
-@contextmanager
-def vision_peer(folder):
-    from context_time_travel.real import BranchingModel
-    from context_time_travel.store import Store
-    from serve.test_cow_vision_text_flow import (
-        ROOT,
-        ChatTemplate,
-        CowImageNormalizer,
-        CowPromptEncoder,
-        CowVisionPreparer,
-        CowVisionPromptEncoder,
-        EncoderFixture,
-        TextCPUBackend,
-        TextTokenizer,
-    )
-
-    store = Store(folder / "pcc")
-    tokenizer = TextTokenizer()
-    encoder = EncoderFixture()
-    renderer = CowPromptEncoder(
-        tokenizer, ChatTemplate(ROOT / "serve/chat_template.jinja"), {"enable_thinking": False}
-    )
-    mixed = CowVisionPromptEncoder(renderer, renderer_id="c" * 64)
-    preparer = CowVisionPreparer(
-        store, CowImageNormalizer(), mixed, encoder, original_bytes_limit=64 * 1024**2
-    )
-    info = dict(model_contract_id="a" * 64, execution_profile_id="b" * 64, eos_tokens=[257])
-    profile = dict(
-        model_contract_id=info["model_contract_id"],
-        execution_profile_id=info["execution_profile_id"],
-        model_weights_sha256="a" * 64,
-        execution=dict(
-            GPU=[0],
-            resume_contract="identical-mixed-native-operators-v1",
-            generated_operator="normal-verifier-decode",
-            native_request_protocol="consumed-greedy-ack-v1",
-            # MixedCPUBackend records each prefill as one chunk, up to capacity.
-            prefill_chunk=65536,
-            embedding_width=4,
-            capacity=65536,
-            eos_tokens=[257],
-        ),
-    )
-
-    def factory(gpu):
-        from context_time_travel.capabilities import NativeCapabilities
-
-        backend = TextCPUBackend(profile)
-        backend.capabilities = lambda: NativeCapabilities(
-            "cpu-fixture",
-            "test",
-            info["model_contract_id"],
-            info["execution_profile_id"],
-            ("text", "image"),
-            "synthetic",
-            profile["execution"]["resume_contract"],
-            65536,
-            None,
-            None,
-            None,
-        )
-
-        backend.next_token = 257
-        return BranchingModel(store.root, backend, profile)
-
-    config = PoolConfig(gpus=(0,), ram_bytes=2**30, disk_bytes=64 * 1024**2, min_available_bytes=0)
-    coordinator = ContextCoordinator(store.root, config, factory, input_preparer=preparer)
-    try:
-        coordinator.ready(5)
-        adapter = CowAdapter(coordinator)
-        text = CowTextAdapter(
-            adapter,
-            tokenizer,
-            renderer.render,
-            renderer.encode_rendered,
-            append_user_suffix=renderer.append_user_suffix,
-            append_initial_user_suffix=renderer.append_initial_user_suffix,
-            initial_root_mode=renderer.initial_root_mode,
-            renderer_id="c" * 64,
-            vision_preparer=preparer,
-            mixed_renderer=mixed,
-        )
-        with serve(folder, coordinator, adapter, text, info):
-            yield encoder
-    finally:
-        coordinator.close()
+    launcher.chmod(0o700)
+    with patch.dict(os.environ, QCODEX_LAUNCHER_BIN=str(launcher), QCODEX_WORKFLOW_MODEL="model-a"):
+        yield Trace(folder / "requests")

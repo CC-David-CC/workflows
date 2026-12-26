@@ -1,4 +1,4 @@
-"""Session-local Qcodex fleet actions backed by the same ledger as the MCP tools."""
+"""Session-local Qcodex fleet actions backed by the same graph as the MCP tools."""
 
 import hashlib
 import json
@@ -8,10 +8,9 @@ import sys
 import unicodedata
 from pathlib import Path
 
-from branchwrite.records import WriterBusy
-
+from .ahead import ahead
 from .graph import graph, selected
-from .runtime import Limits, WorkflowError, check_name, check_text, open_run
+from .runtime import Limits, WorkflowError, WriterBusy, check_name, check_text, open_run
 
 
 def clean(text):
@@ -66,14 +65,17 @@ def browse(run, action):
     nodes = {n["name"]: n for n in view["nodes"]}
     options = []
     limits = view["limits"]
-    title = f"PCC · {len(nodes) - 1}/{limits['branches']} forks"
-    subtitle = f"{view['reserved_tokens']:,}/{limits['tokens']:,} output tokens reserved"
-    if nodes["base"]["status"] == "unprepared":
-        return {"body": "Use /btw --on pcc --base CONTEXT or ask the agent to call pcc_prepare."}
+    forks = sum(1 for e in view["edges"] if e["kind"] == "fork")
+    title = f"PCC · {run.state.name} · {forks}/{limits['branches']} forks"
+    subtitle = f"{view['reserved_tokens']:,}/{limits['tokens']:,} output tokens reserved · {view['settled_usage']['cc']:,} CC"
+    if nodes["base"]["status"] == "unprepared" and len(nodes) == 1:
+        return {
+            "body": "Use /tree pcc anchor for this chat, /btw --on pcc --base CONTEXT for separate facts, or ask the agent to call pcc_prepare."
+        }
     name = action.get("node")
     bring = action.get("bring")
     if bring:
-        if nodes.get(bring, {}).get("status") != "complete":
+        if nodes.get(bring, {}).get("status") not in ("complete", "evidence"):
             raise WorkflowError("Only a complete answer can be carried to a different checkpoint.")
         title = f"Bring {bring} to another checkpoint"
         subtitle = "Select a context parent. Edit the draft and add a question before submitting."
@@ -106,7 +108,7 @@ def browse(run, action):
                     draft=f"/btw --on pcc --from {name} ",
                 )
             )
-        if node["status"] == "complete":
+        if node["status"] in ("complete", "evidence"):
             options.append(
                 option(
                     "Bring answer elsewhere",
@@ -124,6 +126,7 @@ def browse(run, action):
             [
                 f"{name} · {node['status']}",
                 node.get("context", node.get("prompt", "")),
+                receipt(node),
                 node.get("text", ""),
             ]
         )
@@ -139,29 +142,110 @@ def browse(run, action):
     return dict(title=title, subtitle=subtitle, options=options)
 
 
-def route(state, limits, action):
+def receipt(row):
+    usage = row.get("usage")
+    if not usage:
+        return ""
+    return (
+        f"{usage['cc']:,} CC · {usage['reused_tokens']:,}/{usage['input_tokens']:,} input tokens reused "
+        f"({usage['reuse_percent']}%) · {usage['accepted']:,} generated"
+    )
+
+
+def current_turn(op, original, thread, model):
+    if not (original and thread and model):
+        raise WorkflowError("Complete a local Qcodex turn first.")
+    try:
+        response = subprocess.run(
+            [original, "--workflow-turn"],
+            input=json.dumps(dict(action=op, thread=thread, model=model)),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=90,
+        )
+        item = json.loads(response.stdout)
+        if (
+            item["thread"] != thread
+            or not item["turn"]
+            or item["event"] != ("anchor" if op == "anchor" else "answer")
+        ):
+            raise ValueError
+        if op == "export" and not isinstance(item["text"], str):
+            raise ValueError
+        return item
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        raise WorkflowError("Wait for a completed answer in the current local Qcodex thread.") from exc
+
+
+def save_answer(state, limits, args, original, thread, model):
+    if len(args) != 3 or not (thread and model and original):
+        raise WorkflowError(
+            'In a local chat, use /tree pcc save NAME or /tree pcc save NAME "exact quote".'
+        )
+    name, *tail = args[2].split(maxsplit=1)
+    check_name(name)
+    try:
+        quote = json.loads(tail[0]) if tail else None
+    except ValueError:
+        raise WorkflowError("Enclose the exact quote in double quotes.") from None
+    if tail:
+        check_text(quote)
+    item = current_turn("export", original, thread, model)
+    text, turn = item["text"], item["turn"]
+    if quote and quote not in text:
+        raise WorkflowError("The quote does not match the latest completed answer.")
+    with open_run(state, limits) as run:
+        run.save_finding(name, thread, turn, quote or text)
+    return {"body": f"Saved {name} as evidence. View with /tree pcc {name} or use --evidence {name}."}
+
+
+def route(state, limits, action, *, original=None, thread=None, model=None):
     op = action.get("op")
     args = action.get("args", "").split(maxsplit=2)
+    if op == "tree" and args == ["pcc", "anchor"]:
+        item = current_turn("anchor", original, thread, model)
+        with open_run(state, limits) as run:
+            run.anchor(thread, item["turn"], model)
+        return {
+            "body": "Pinned the latest completed turn as base. New graph forks can read its history."
+        }
+    if op == "tree" and args[:2] == ["pcc", "save"]:
+        return save_answer(state, limits, args, original, thread, model)
     if op == "btw" and args[:2] == ["--on", "pcc"]:
         if len(args) != 3:
             raise WorkflowError("Use /btw --on pcc QUESTION.")
         question = args[2]
         with open_run(state, limits) as run:
             if question.startswith("--base "):
-                run.prepare(question[7:].strip())
-                return {"body": "PCC base ready. Use /tree pcc to explore it."}
-            request = arguments(question)
-            if run.status()["base"]["status"] == "unprepared":
-                if request["source"] != "base" or request["evidence"]:
-                    raise WorkflowError("Prepare a base before referencing another answer.")
-                run.prepare("Answer the explicit side questions. State any missing assumptions.")
-            result = run.fork(**request)
-            return {
-                "body": clean(
-                    f"{result['source']} → {result['name']} · {result['status']}\n"
-                    + result.get("text", "")
-                )
-            }
+                base = run.prepare(question[7:].strip())
+                return {
+                    "body": f"PCC base {base['status']}. Use /tree pcc to explore it.\n" + receipt(base)
+                }
+            if question.startswith("--ahead "):
+                plan = ahead(run, **arguments(question[8:].strip()))
+                rows = plan["forks"]
+            else:
+                request = arguments(question)
+                if run.status()["base"]["status"] == "unprepared":
+                    if request["source"] != "base":
+                        raise WorkflowError("Prepare a base before referencing another branch.")
+                    from .graph import with_evidence
+
+                    with_evidence(run, request["prompt"], "base", request["evidence"])
+                    run.prepare("Answer the explicit side questions. State any missing assumptions.")
+                rows = [run.fork(**request)]
+            lines = [
+                f"{r['source']} → {r['name']} · {r['status']} {r.get('error', '')} {receipt(r)}"
+                for r in rows
+            ]
+            if "usage" in run.status("base"):
+                base = run.status("base")
+                lines.insert(0, f"Shared base · {base['status']} " + receipt(base))
+            lines.append(rows[-1].get("text", "Inspect /tree pcc for the last completed turn."))
+            if state.parent.name == "graphs":
+                lines.append(f"Reopen with qcodex --graph {state.name}")
+            return {"body": clean("\n".join(lines))}
     if op == "pcc-view" or (op in ("tree", "jobs") and args[:1] == ["pcc"]):
         with open_run(state, limits, offline=True) as run:
             if op != "pcc-view" and len(args) > 1:
@@ -176,8 +260,14 @@ def main():
         os.execv(original, [original, *args])
     raw = sys.stdin.buffer.read()
     try:
+        payload = json.loads(raw)
         view = route(
-            Path(folder), Limits(int(branches), int(tokens), int(chunk)), json.loads(raw)["action"]
+            Path(folder),
+            Limits(int(branches), int(tokens), int(chunk)),
+            payload["action"],
+            original=original,
+            thread=payload.get("thread"),
+            model=payload.get("model"),
         )
     except WriterBusy:
         view = {"error": "This PCC run is busy. Wait for its current operation, then check /tree pcc."}

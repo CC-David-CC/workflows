@@ -35,20 +35,22 @@ class Plan(BaseModel):
             existing = {n for n in run.jobs if run.describe(n)["status"] == "complete"}
             available.update(existing - {f.name for f in self.forks})
         complete = available.copy()
-        tokens = run.reserved()
+        tokens = run.reserved() + run.base_reservation()
         branches = len(run.jobs)
         for fork in self.forks:
             check_name(fork.name)
             check_text(fork.prompt)
             evidence = normalize(fork.evidence)
-            validate_evidence(evidence, fork.source, available)
+            validate_evidence(evidence, fork.source, available | run.findings.keys())
+            if fork.name in run.findings:
+                raise WorkflowError("A saved finding already uses this name.")
             for ref, name in zip(evidence, names(evidence)):
+                if name in run.findings:
+                    passages(run.findings[name]["text"], ref)
                 if name in run.jobs and run.describe(name)["status"] == "complete":
                     passages(run.result(run.jobs[name])["text"], ref)
             if fork.name in available or fork.source not in available:
                 raise WorkflowError("Use distinct names and reference only base or earlier forks.")
-            if fork.max_tokens > run.limits.chunk * 64:
-                raise WorkflowError("A fork would require more than 64 native requests.")
             if fork.name in run.jobs:
                 prior = run.inputs(run.jobs[fork.name])
                 if prior["image_ids"] or any(
@@ -62,10 +64,12 @@ class Plan(BaseModel):
         if tokens > run.limits.tokens or branches > run.limits.branches:
             raise WorkflowError("Plan exceeds the session budget.")
         base = run.prepare(self.context, images) if self.context is not None else run.status()["base"]
+        if base["status"] != "ready":
+            complete.discard("base")
         answers = []
         for fork in self.forks:
             if fork.source not in complete or any(
-                n not in complete for n in names(normalize(fork.evidence))
+                n not in complete and n not in run.findings for n in names(normalize(fork.evidence))
             ):
                 answers.append({"name": fork.name, "source": fork.source, "status": "blocked"})
                 continue
@@ -78,6 +82,5 @@ class Plan(BaseModel):
             "base": base,
             "forks": answers,
             "reserved_tokens": run.reserved(),
-            "model_contract_id": run.profile["model_contract_id"],
-            "execution_profile_id": run.profile["execution_profile_id"],
+            **run.profile,
         }

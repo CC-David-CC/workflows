@@ -20,6 +20,7 @@ class FleetTests(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state = self.folder / "run"
         self.limits = Limits()
+        self.entry = os.environ.get("QCODEX_LAUNCHER_BIN")
         self.trace = self.enterContext(peer(self.folder))
 
     def send(self, op, args):
@@ -43,7 +44,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(draft, '/btw --on pcc --from origin --quote deeper "')
         answer = self.send("btw", draft[5:] + 'ex" Check.')
         self.assertEqual(self.send("btw", draft[5:] + 'ex" Check.'), answer)
-        self.assertIn('"quotes": ["ex"]', bytes(self.trace[-1][1]).decode())
+        self.assertIn('"quotes": ["ex"]', self.trace[-1]["prompt"])
         self.assertEqual(len(self.trace), 3)
         self.assertIn("origin", self.send("jobs", "pcc origin")["body"])
         self.assertIn("options", self.send("tree", "pcc"))
@@ -63,7 +64,12 @@ class FleetTests(unittest.TestCase):
             self.assertFalse(launch.call_args.kwargs["with_qcodex"])
             run(parser().parse_args(["codex"]))
             self.assertTrue(launch.call_args.kwargs["with_qcodex"])
+            run(parser().parse_args(["codex", "--single-agent"]))
+            self.assertFalse(launch.call_args.kwargs["with_qcodex"])
+            self.assertIn("features.multi_agent=false", launch.call_args.args[1])
+            self.assertIn("features.multi_agent_v2=false", launch.call_args.args[1])
             run(parser().parse_args(["codex", "--no-qcodex"]))
+            self.assertEqual(launch.call_args.args[1], [])
             self.assertFalse(launch.call_args.kwargs["with_qcodex"])
 
     def test_cli_graph_reopens_offline_and_escapes_prompts(self):
@@ -73,13 +79,13 @@ class FleetTests(unittest.TestCase):
         invoke("prepare", "--context", "</script><script>bad()</script>", "--branches", "4")
         invoke("fork", "a", "First")
         invoke("fork", "b", "Back", "--quote", "a", "h")
-        with patch.dict(os.environ, BW_COW_CONNECTION="/missing"):
+        with patch.dict(os.environ, QCODEX_LAUNCHER_BIN="/missing"):
             target = self.folder / "out.html"
             self.assertEqual(invoke("graph", "--html", str(target))["nodes"], 3)
             self.assertEqual(invoke("status")["limits"]["branches"], 4)
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
             self.assertNotIn("</script><script>bad()", target.read_text())
-            self.assertNotIn(os.environ["BW_COW_API_KEY"], target.read_text())
+            self.assertNotIn(os.environ["QCODEX_LAUNCHER_BIN"], target.read_text())
             with self.assertRaises(FileExistsError):
                 invoke("graph", "--html", str(target))
 
@@ -87,7 +93,7 @@ class FleetTests(unittest.TestCase):
         os.getenv("QCODEX_LAUNCHER_BIN"), "Set QCODEX_LAUNCHER_BIN to check the paired release"
     )
     def test_installed_desktop_release_and_helper(self):
-        entry = Path(os.environ["QCODEX_LAUNCHER_BIN"])
+        entry = Path(self.entry)
         folder = self.folder / "overlay"
         folder.mkdir()
         staged = stage(entry, folder, self.state, self.limits)
@@ -108,7 +114,7 @@ class FleetTests(unittest.TestCase):
         from workflows.desktop import CRAFT, digest
         from workflows.release import selected_launcher, use
 
-        entry = Path(os.environ["QCODEX_LAUNCHER_BIN"])
+        entry = Path(self.entry)
         original = (entry.with_name("qcodex-base") if digest(entry) == CRAFT else entry).resolve()
         with patch.dict(os.environ, XDG_DATA_HOME=str(self.folder)):
             self.assertIsNone(selected_launcher())

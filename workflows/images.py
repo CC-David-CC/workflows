@@ -1,11 +1,57 @@
 """Host-selected local image inputs. Never accept filesystem paths from MCP callers."""
 
 import hashlib
+from io import BytesIO
 from pathlib import Path
 
-from branchwrite.image_policy import ImageBudget
+from PIL import Image
 
-from .runtime import WorkflowError, check_name, check_text, image_ids
+from .runtime import WorkflowError, check_name, check_text
+
+
+class ImageBudget:
+    """Preflight placements using the selected worker's advertised limits."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self.file_limit = policy["max_image_bytes"]
+        self.encoded = self.pixels = self.decoded = 0
+
+    def add(self, data):
+        if len(data) > self.file_limit:
+            raise ValueError("Image exceeds the advertised file limit.")
+        try:
+            with Image.open(BytesIO(data), formats=["JPEG", "PNG"]) as im:
+                if im.format.lower() not in self.policy["formats"] or getattr(im, "is_animated", False):
+                    raise ValueError("Choose a supported still image.")
+                w, h = im.size
+                if w * h > self.policy["max_image_pixels"]:
+                    raise ValueError("Image exceeds the pixel limit.")
+                im.verify()
+        except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise ValueError("Invalid or oversized image.") from exc
+        encoded = self.encoded + 4 * ((len(data) + 2) // 3)
+        pixels = self.pixels + w * h
+        decoded = self.decoded + 4 * ((w + 31) // 32 * 32) * ((h + 31) // 32 * 32)
+        if (
+            encoded > self.policy["max_request_bytes"]
+            or pixels > self.policy["max_request_pixels"]
+            or decoded > self.policy["max_decoded_bytes"]
+        ):
+            raise ValueError("Images exceed the advertised request budget.")
+        self.encoded, self.pixels, self.decoded = encoded, pixels, decoded
+
+
+def image_ids(images, policy):
+    if not images:
+        return []
+    budget = ImageBudget(policy)
+    try:
+        for data in images:
+            budget.add(data)
+    except ValueError as exc:
+        raise WorkflowError(str(exc)) from exc
+    return [hashlib.sha256(data).hexdigest() for data in images]
 
 
 def read_image(path, limit):
@@ -16,7 +62,9 @@ def read_image(path, limit):
 
 
 def originals(paths, session):
-    budget = ImageBudget(session.image_policy() if paths else None)
+    if not paths:
+        return []
+    budget = ImageBudget(session.image_policy())
     images = []
     for path in paths:
         data = read_image(path, budget.file_limit)
@@ -84,7 +132,7 @@ def gallery(
     required = len(set(names) - run.jobs.keys())
     if (
         len(run.jobs) + required > run.limits.branches
-        or run.reserved() + required * max_tokens > run.limits.tokens
+        or run.reserved() + run.base_reservation() + required * max_tokens > run.limits.tokens
     ):
         raise WorkflowError("Gallery exceeds the remaining branch or output budget.")
     if context is None:

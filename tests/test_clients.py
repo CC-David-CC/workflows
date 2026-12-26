@@ -37,13 +37,13 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("qcodex_task", config["tools"])
         self.assertNotIn("--with-qcodex", config["args"])
         self.assertNotIn("env", config)
-        self.assertIn("BW_COW_API_KEY", config["env_vars"])
+        self.assertIn("QCODEX_LAUNCHER_BIN", config["env_vars"])
         self.assertIn('/tmp/"example folder"', config["args"])
         self.assertNotIn("approval_mode", str(client_args("codex", [], Path("/state"), Limits())))
 
     def test_mcp_stdio(self):
         async def requests(state):
-            env = {k: os.environ[k] for k in ("BW_COW_API_KEY", "BW_COW_CONNECTION")}
+            env = {k: os.environ[k] for k in ("QCODEX_LAUNCHER_BIN", "QCODEX_WORKFLOW_MODEL")}
             peer_args = StdioServerParameters(
                 command=sys.executable,
                 args=["-I", "-m", "workflows", "serve", "--state", state],
@@ -221,7 +221,7 @@ class BinaryTests(unittest.TestCase):
         self.state = root / "state"
         self.home = root / "home"
         self.home.mkdir()
-        self.env = {k: os.environ[k] for k in ("BW_COW_API_KEY", "BW_COW_CONNECTION", "PATH")}
+        self.env = {k: os.environ[k] for k in ("QCODEX_LAUNCHER_BIN", "QCODEX_WORKFLOW_MODEL", "PATH")}
         self.env.update(HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"))
         (self.home / ".codex").mkdir()
 
@@ -326,7 +326,7 @@ class BinaryTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(requests), 3)
-            self.assertNotIn(self.env["BW_COW_API_KEY"], json.dumps(requests))
+            self.assertNotIn(self.env["QCODEX_LAUNCHER_BIN"], json.dumps(requests))
             self.assertEqual(len(self.trace), 1, result.stdout)
             self.assertIn("consumed_tokens", json.dumps(requests[-1]["input"]))
 
@@ -347,5 +347,5 @@ class BinaryTests(unittest.TestCase):
                 self.assertNotIn("exec_command", json.dumps(requests[0]["tools"]))
                 self.assertEqual(len(self.trace), 1)
                 with open_run(self.state, Limits()) as run:
-                    self.assertEqual(run.status("review")["source_snapshot"], base["head"]["tip"])
+                    self.assertEqual(run.status("review")["source_turn"], base["head"])
                     self.assertEqual(run.status()["qcodex_task"], "Closed")
