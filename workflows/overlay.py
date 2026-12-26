@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
-from .runtime import WorkflowError
+from .runtime import WorkflowError, json_body
 
 
 def signature(value):
@@ -34,6 +34,19 @@ def git(root, *args, data=None, index=None):
     ).stdout.decode()
 
 
+def check_path(path):
+    parts = PurePosixPath(path)
+    require(
+        not parts.is_absolute()
+        and path == str(parts)
+        and parts.parts
+        and not {"..", ".git"}.intersection(p.lower() for p in parts.parts)
+        and all(c.isprintable() and c != "\\" for c in path),
+        "Unsafe path.",
+    )
+    return parts
+
+
 def snapshot(root, paths):
     """Capture only explicitly requested, committed regular UTF-8 files."""
     root = Path(root).resolve(strict=True)
@@ -43,15 +56,7 @@ def snapshot(root, paths):
     base = git(root, "rev-parse", "--verify", "HEAD^{commit}").strip()
     files = {}
     for path in paths:
-        parts = PurePosixPath(path)
-        require(
-            not parts.is_absolute()
-            and path == str(parts)
-            and parts.parts
-            and not {"..", ".git"}.intersection(p.lower() for p in parts.parts)
-            and all(c.isprintable() and c != "\\" for c in path),
-            "Unsafe path.",
-        )
+        check_path(path)
         row = git(root, "ls-tree", "-z", base, "--", path)
         attr, _, found = row.partition("\t")
         require(
@@ -67,7 +72,7 @@ def snapshot(root, paths):
     return dict(root=str(root), head=base, files=files)
 
 
-def overlay(text, view):
+def overlay(text, view, *, draft_format=False):
     """A model can only propose full replacements inside the host's list."""
 
     def unique(pairs):
@@ -75,7 +80,26 @@ def overlay(text, view):
         require(len(result) == len(pairs), "Repeated key.")
         return result
 
-    changes = json.loads(text, object_pairs_hook=unique)
+    if draft_format:
+        # Some local models append notes about their diff or tests. The first
+        # record alone specifies the files. Generate the diff and checks ourselves.
+        body = json_body(text).strip()
+        changes, end = json.JSONDecoder(object_pairs_hook=unique).raw_decode(body)
+        rest = body[end:].replace("\r\n", "\n")
+        require(
+            not rest
+            or (rest.startswith("\n\n") and not rest.lstrip().startswith(("{", "[", "```json"))),
+            "Ambiguous patch records.",
+        )
+    else:
+        changes = json.loads(text, object_pairs_hook=unique)
+    if (
+        draft_format
+        and isinstance(changes, dict)
+        and changes.keys() <= view.keys()
+        and all(isinstance(v, str) for v in changes.values())
+    ):
+        changes = {"replace": changes}
     require(isinstance(changes, dict) and changes.keys() == {"replace"}, "Invalid patch object.")
     updates = changes["replace"]
     require(isinstance(updates, dict) and updates and updates.keys() <= view.keys(), "Unapproved path.")

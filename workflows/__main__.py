@@ -5,7 +5,6 @@ import asyncio
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -14,7 +13,7 @@ from .graph import graph, selected
 from .images import gallery, originals
 from .launch import launch
 from .plan import Plan
-from .runtime import Limits, WorkflowError, open_run
+from .runtime import Limits, WorkflowError, new_state, open_run
 
 EXISTING = {"branches", "goal", "goal-trace", "status", "resume", "graph", "fork"}
 
@@ -25,6 +24,16 @@ def parser():
     from .branch_cli import flags
 
     flags(commands)
+    for name, help_text in (
+        ("connect", "Register the Qcodex tool once for ordinary Codex sessions"),
+        ("assist", "Serve the single Qcodex task tool over MCP stdio"),
+    ):
+        cmd = commands.add_parser(name, help=help_text, allow_abbrev=False)
+        cmd.add_argument(
+            "--tools",
+            action="store_true",
+            help="Allow project inspection, private file edits and read-only checks",
+        )
     for name, help_text in {
         "codex": "Launch Codex with PCC forks, bounded Qcodex goals and a Qcodex advisor",
         "qcodex": "Launch Qcodex with native PCC tools",
@@ -176,16 +185,16 @@ def parser():
     return root
 
 
-def new_state():
-    root = (
-        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "workflows" / "graphs"
-    )
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return Path(tempfile.mkdtemp(prefix="run-", dir=root)).absolute()
-
-
 def run(args):
     cmd = args.command
+    if cmd == "connect":
+        from .launch import connect
+
+        return connect(allow_tools=args.tools)
+    if cmd == "assist":
+        from .assist import assistant
+
+        return assistant(allow_tools=args.tools).run(transport="stdio")
     if cmd == "check-models":
         from .vision import check_models
 

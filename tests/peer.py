@@ -76,6 +76,14 @@ def serve(root):
         return
     send("started", thread=thread, turn=turn)
     answer = "READY" if not parent else "hi" if depth == 1 else "next"
+    if prompt.startswith("Draft a working code change."):
+        task = prompt.partition("\nTask\n")[2].partition("\nFiles\n")[0]
+        if task == "escape":
+            answer = json.dumps({"replace": {"../outside": "bad"}})
+        else:
+            answer = "```json\n" + json.dumps({"replace": {"example.txt": task + "\n"}}) + "\n```"
+            if task == "lost":
+                prompt = "drop completion"
     if prompt.startswith("Work on this one bounded objective."):
         task = prompt.splitlines()[1]
         decision = {
@@ -120,6 +128,16 @@ def serve(root):
         row.update(tools=[{"type": "commandExecution", "status": "completed"}])
         if prompt == "Read fixture":
             row["text"] = Path("fixture.txt").read_text()
+        if "Check the code change in the private copy" in prompt:
+            seen = Path("example.txt").read_text().strip()
+            if seen == "unchecked":
+                row["tools"] = []
+            report = dict(
+                decision="blocked" if seen == "failed" else "done",
+                result="Inspected the copy",
+                evidence=[seen],
+            )
+            row["text"] = "```json\n" + json.dumps(report) + "\n```"
     if prompt == "exhaust":
         usage["accepted"] = request["max_tokens"]
         row.update(text=None, failed="output_limit")

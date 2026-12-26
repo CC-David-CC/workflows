@@ -1,8 +1,50 @@
-# Delegate a bounded goal to Qcodex
+# Delegate work to Qcodex
+
+## Ordinary Codex sessions
+
+After [one-time setup](../README.md#use-qcodex-from-ordinary-codex), open `codex` in the project and ask for the result you want. For example, “Fix the page count for exact multiples and add a regression test.” Codex can choose the local tool on its own. Asking for the local model explicitly makes that preference clear. The driving agent keeps its own provider, permissions and responsibility for the finished change.
+
+The `workflows` server advertises one tool. These examples show the calls Codex can make internally.
+
+```python
+first_result = qcodex(task="Trace the wrong page count and show a failing input.")
+qcodex(task="Check whether the same issue affects empty input.", after=first_result["ref"])
+qcodex(task="Fix the page count and check exact multiples.", files=["pages.py"])
+```
+
+- **Inspect.** With project access enabled, the default task can use read-only shell and file tools in the Codex working directory. Workflows creates a private graph on first use. Independent calls share a neutral prefix, each with a fresh fork. A repeated settled task can incur new charges and see changed files.
+- **Follow up.** Passing a returned `ref` selects that answer as the context parent. Use the same reference twice to try two directions. References belong to this server session. The `graph` and report branch names let you inspect the saved run later with `workflows status --graph NAME` or open it with the advanced launcher.
+- **Implement.** Passing `files` selects current project contents, including uncommitted edits. New paths are allowed. Workflows validates Qcodex's replacements, writes only to a private copy, computes a unified diff and forks from the edit for read-only shell checks there. Each new request snapshots the selected paths again. The copy contains only those files. Reads still follow Qcodex's sandbox policy. Select up to 32 UTF-8 files of at most 48,000 bytes each. The entire draft prompt must fit in 65,536 bytes. Use checks that work without writing build artifacts. The host rejects symlinks, absolute paths, traversal, repeated targets, Git metadata and replacements outside the selection.
+- **Review.** A tool receipt can show that a command ran. Codex still needs to check the assertion, diff and current project contents, apply the parts it accepts and test the result. A reported success with no completed shell command during the check returns `missing_check`. A failed check can still return a diff. `verified` stays false and `applied_to_project` stays false. The tool has no permission to promote changes, commit, merge or push.
+
+### Configuration and cost
+
+`workflows connect --tools` adds the optional stdio server to `$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). It uses the installing environment's Python in isolated mode. Keep that environment available. The command preserves existing settings and adds a four-second grace period for optional MCP discovery if none is set. Codex approval rules still apply. Use `codex mcp get workflows` to inspect the registration. To remove it, run `codex mcp remove workflows`. The shared grace setting is separate. Remove `mcp_optional_startup_grace_ms = 4000` if setup added it and you want the previous startup timing.
+
+Use `workflows connect` without `--tools` for text-only access. A different registration under the same name must be removed before switching. Other MCP clients can start `workflows assist --tools` over stdio directly. Give calls time to finish. Codex uses a 1,800-second tool timeout here.
+
+Qcodex uses its configured model or the launch environment's `QCODEX_WORKFLOW_MODEL`. The first task spends one acknowledgement. A task reserves up to 16,384 output tokens. Inspection allows up to four turns, each with up to four requests of 1,024 output tokens. An edit uses one 4,096-token request and leaves up to three turns for checks. Text-only tasks allow up to twelve single-request turns. Tasks stop early on completion, blockers, deadline or errors.
+
+Each graph has twelve fork slots. When another task would exceed that capacity, Workflows pins the selected turn in a fresh graph with no extra acknowledgement. A follow-up keeps the chosen answer's history. An independent question keeps the neutral base. Retain the original graph's private data directory for future forks.
+
+`usage` covers the task, including drafting and checks. `graph_usage` includes preparation and earlier tasks in the same graph. Both count settled requests only. OpenAI usage is separate. If `pending` is present, repeat the same arguments in the same session to reconcile the original receipt. After a disconnect check the saved graph before submitting a new task. Prompts, file contents, model output and staged drafts are private local state. Selected content can reach the PCC service and returned results can reach the driving model. Keep secrets out of tasks.
+
+### Live edit check
+
+On December 26, 2026, an ordinary Codex 0.179.0 session with Astra used the installed tool against Qwen4 on llm-49. The assignment was to fix an off-by-one error in a disposable Python project. Codex supplied one task and `files=["pages.py"]`. The local model produced an integer ceiling division fix. Its check ran a shell command in the private copy and reported six passing cases. Astra accepted the arithmetic change, preserved the project's file ending and independently tested 25,050 combinations, a large integer and division by zero. The final project diff changed one line.
+
+| Local work | Requests | CC | Input reuse |
+| --- | ---: | ---: | ---: |
+| Draft and check | 3 | 3,812 | 9,496 / 10,472 (90.68%) |
+| Including preparation | 4 | 4,565 | 11,552 / 13,121 (88.04%) |
+
+These figures describe one successful run. Earlier trials exposed format differences, including a Markdown fence, a bare file map and commentary after a patch. The adapter now accepts these forms for the respective operations. It validates selected paths and discards trailing draft notes. Inspection of saved responses and offline tests cover those variants. In another live run the proposed edit added unnecessary input checks. Review the scope of a fix even when tests pass.
+
+## Explicit goal controls
 
 Codex chooses an objective and a spending allowance. Workflows advances one Qcodex turn at a time from a saved context. The local model can inspect the project when the host permits it. Codex receives one handoff and decides whether to verify, change direction, authorize more work or stop.
 
-## Start from the project directory
+### Start from the project directory
 
 Install this checkout with `uv sync --locked` and use its `.venv/bin/workflows` executable. Start a fresh graph for a new task.
 

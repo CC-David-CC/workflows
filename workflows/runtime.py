@@ -35,6 +35,12 @@ def check_text(text):
         raise WorkflowError("Supply nonempty text up to 65536 UTF-8 bytes.")
 
 
+def json_body(text):
+    """Accept a single Markdown fence. The caller must still validate the entire JSON body."""
+    match = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", text.strip(), flags=re.S | re.I)
+    return match[1] if match else text
+
+
 def check_name(name):
     if type(name) is not str or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", name):
         raise WorkflowError("Use 1–48 letters, digits, underscores or hyphens, starting with a letter.")
@@ -42,6 +48,14 @@ def check_name(name):
 
 class WriterBusy(WorkflowError):
     pass
+
+
+def new_state():
+    root = (
+        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "workflows" / "graphs"
+    )
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=root)).absolute()
 
 
 def request_count(tools, max_requests):
@@ -225,8 +239,18 @@ class Run:
         if self.offline or self.get("config"):
             raise WorkflowError("Choose an empty graph for the current turn.")
         self._info = info(model)
-        self.profile.update(model=self._info["model"], anchored=True)
         home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share").absolute()
+        self._pin(head, self._info["model"], home)
+
+    def inherit(self, prior, source):
+        """Retain a saved turn and its private Qcodex history when a session needs a new graph."""
+        if self.offline or self.get("config") or self._node("base"):
+            raise WorkflowError("Choose a new private graph.")
+        home = prior.get("data_home") or prior.state / "data"
+        self._pin(prior.parent(source), prior.profile["model"], home)
+
+    def _pin(self, head, model, home):
+        self.profile.update(model=model, anchored=True)
         self.db.execute("BEGIN")
         try:
             self.remember("config", dict(profile=self.profile, limits=asdict(self.limits)))
@@ -248,6 +272,11 @@ class Run:
             raise
 
     def prepare(self, context, images=()):
+        self._admit_base(context, images)
+        self._drive("base", images)
+        return self._base()
+
+    def _admit_base(self, context, images=()):
         check_text(context)
         if self.limits.chunk > self.limits.tokens:
             raise WorkflowError("Reserve at least one chunk for the base acknowledgement.")
@@ -263,8 +292,6 @@ class Run:
                 self.worker()
                 self.remember("config", dict(profile=self.profile, limits=asdict(self.limits)))
             self._insert("base", req)
-        self._drive("base", images)
-        return self._base()
 
     def parent(self, source):
         return self.result(source)["head"]
@@ -306,6 +333,7 @@ class Run:
         tools=False,
         max_requests=None,
         objective=None,
+        workspace=None,
     ):
         from .graph import normalize, with_evidence
 
@@ -331,7 +359,7 @@ class Run:
             req["objective"] = objective
         capacity = request_count(tools, max_requests)
         if tools:
-            req.update(tool_workspace=str(Path.cwd()), max_requests=capacity)
+            req.update(tool_workspace=str(workspace or Path.cwd()), max_requests=capacity)
         if name in self.jobs:
             if self.inputs(self.jobs[name]) != req:
                 raise WorkflowError("That name is bound to different inputs.")

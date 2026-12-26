@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .runtime import WorkflowError, check_name, check_text, request_count
+from .runtime import WorkflowError, check_name, check_text, json_body, request_count
 
 
 class Report(BaseModel):
@@ -45,6 +45,7 @@ async def pursue(
     max_requests=None,
     max_tokens=512,
     seconds=600,
+    workspace=None,
 ):
     if run.offline:
         raise WorkflowError("Use a writable private graph.")
@@ -68,7 +69,7 @@ async def pursue(
         requests=requests,
         max_tokens=max_tokens,
         seconds=seconds,
-        workspace=str(Path.cwd()) if tools else None,
+        workspace=str(workspace or Path.cwd()) if tools else None,
         model=run.profile["model"],
     )
     saved = run.get(key)
@@ -117,6 +118,7 @@ async def pursue(
                 tools=tools,
                 max_requests=requests,
                 objective=key,
+                workspace=workspace,
             )
         except WorkflowError:
             if already:
@@ -146,7 +148,7 @@ async def pursue(
             break
         previous = branch
         try:
-            report = Report.model_validate_json(event["text"])
+            report = Report.model_validate_json(json_body(event["text"]))
             if report.decision == "done" and not report.evidence:
                 raise WorkflowError("Completion requires evidence.")
             check_text(report.result)

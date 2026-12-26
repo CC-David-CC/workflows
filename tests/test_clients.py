@@ -19,7 +19,7 @@ from mcp.client.stdio import stdio_client
 from peer import peer
 
 from workflows.advisor import _turn, advise
-from workflows.launch import client_args
+from workflows.launch import client_args, connect
 from workflows.runtime import Limits, WorkflowError, open_run
 
 
@@ -354,6 +354,9 @@ class BinaryTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("CODEX_BIN"), "Set CODEX_BIN to test the Codex runtime")
     def test_codex_binary(self):
+        # An explicit graph launch must replace the normal one-tool registration.
+        with patch.dict(os.environ, self.env):
+            connect(allow_tools=True)
         calls = [
             ("pcc_prepare", {"context": "Shared"}),
             ("pcc_fork", {"name": "proposal", "prompt": "Review"}),
@@ -367,7 +370,6 @@ class BinaryTests(unittest.TestCase):
                     "exec",
                     "--sandbox",
                     "read-only",
-                    "--ignore-user-config",
                     "--ephemeral",
                     "--skip-git-repo-check",
                     "--no-subagents",
@@ -392,6 +394,7 @@ class BinaryTests(unittest.TestCase):
             self.assertNotIn(self.env["QCODEX_LAUNCHER_BIN"], json.dumps(requests))
             self.assertEqual(len(self.trace), 1, result.stdout)
             self.assertIn("consumed_tokens", json.dumps(requests[-1]["input"]))
+            self.assertNotIn('"name": "qcodex"', json.dumps(requests[0]["tools"]))
 
     @unittest.skipUnless(os.environ.get("CODEX_BIN"), "Set CODEX_BIN to test the Codex runtime")
     def test_codex_receives_local_goal_handoff(self):
@@ -403,13 +406,30 @@ class BinaryTests(unittest.TestCase):
         "Set both binaries and the paired QCODEX_SOURCE launcher directory",
     )
     def test_codex_to_native_qcodex_goal_with_real_file_read(self):
+        self._native_goal(ordinary=False)
+
+    @unittest.skipUnless(
+        all(os.environ.get(k) for k in ("CODEX_BIN", "QCODEX_BIN", "QCODEX_SOURCE")),
+        "Set both binaries and the paired QCODEX_SOURCE launcher directory",
+    )
+    def test_plain_codex_to_native_qcodex_with_real_file_read(self):
+        self._native_goal(ordinary=True)
+
+    @unittest.skipUnless(
+        all(os.environ.get(k) for k in ("CODEX_BIN", "QCODEX_BIN", "QCODEX_SOURCE")),
+        "Set both binaries and the paired QCODEX_SOURCE launcher directory",
+    )
+    def test_plain_codex_asks_qcodex_to_edit_and_check_its_own_copy(self):
+        self._native_goal(ordinary=True, edit=True)
+
+    def _native_goal(self, *, ordinary, edit=False):
         count = self.home / "count"
         count.write_text("0")
         (self.home / "sample.txt").write_text("LOCAL-EVIDENCE-413")
 
         def reply(i):
             count.write_text(str(i + 1))
-            if i == 1:
+            if i == (2 if edit else 1):
                 return dict(
                     type="function_call",
                     id="fc_1",
@@ -428,6 +448,8 @@ class BinaryTests(unittest.TestCase):
                     )
                 )
             )
+            if edit and i == 1:
+                content = json.dumps({"sample.txt": "UPDATED-EVIDENCE-619"})
             return dict(
                 type="message",
                 role="assistant",
@@ -451,17 +473,77 @@ class BinaryTests(unittest.TestCase):
             )
             helper.chmod(0o700)
             self.env.update(QCODEX_LAUNCHER_BIN=str(helper), QCODEX_WORKFLOW_MODEL="qwen4-llm-49-gpu")
-            with chdir(self.home):
-                self._goal_handoff()
+            if ordinary:
+                self._plain_handoff(edit)
+                (self.state,) = (self.home / ".local/state/workflows/graphs").iterdir()
+            else:
+                with chdir(self.home):
+                    self._goal_handoff()
             self.assertEqual(len(requests), 4)
-            self.assertIn("LOCAL-EVIDENCE-413", json.dumps(requests[2]["input"]))
-            self.assertIn("Read-only file system", json.dumps(requests[2]["input"][-1]))
+            self.assertEqual((self.home / "sample.txt").read_text(), "LOCAL-EVIDENCE-413")
+            self.assertFalse((self.home / "forbidden.txt").exists())
+            check = requests[3 if edit else 2]["input"][-1]
+            self.assertIn("Read-only file system", json.dumps(check))
+            if edit:
+                self.assertIn("UPDATED-EVIDENCE-619", json.dumps(check))
+                self.assertIn("LOCAL-EVIDENCE-413", json.dumps(requests[1]["input"]))
+                self.assertIn("Step 1 of 3", json.dumps(requests[3]["input"]))
+                with open_run(self.state, offline=True) as run:
+                    self.assertEqual(run.status("goal-q1-1")["usage"]["prefix"], "inherited")
+                    staged = self.state / run.get("staged:q1")
+                    self.assertEqual((staged / "sample.txt").read_text(), "UPDATED-EVIDENCE-619")
+                    self.assertFalse((staged / "forbidden.txt").exists())
+                return
+            self.assertIn("LOCAL-EVIDENCE-413", json.dumps(check))
             self.assertIn("Step 1 of 4", json.dumps(requests[3]["input"]))
             self.assertIn("Step 2 of 4", json.dumps(requests[3]["input"]))
-            self.assertFalse((self.home / "forbidden.txt").exists())
             with open_run(self.state, offline=True) as run:
-                self.assertEqual(run.status("goal-audit-1")["usage"]["requests"], 2)
-                self.assertEqual(run.status("goal-audit-2")["usage"]["prefix"], "inherited")
+                name = "q1" if ordinary else "audit"
+                self.assertEqual(run.status(f"goal-{name}-1")["usage"]["requests"], 2)
+                self.assertEqual(run.status(f"goal-{name}-2")["usage"]["prefix"], "inherited")
+
+    def _plain_handoff(self, edit):
+        config = self.home / ".codex/config.toml"
+        config.write_text(
+            'approval_policy="never"\nsandbox_mode="danger-full-access"\n'
+            f'[projects.{json.dumps(str(self.home))}]\ntrust_level="trusted"\n'
+        )
+        with patch.dict(os.environ, self.env):
+            connect(allow_tools=True)
+        args = {"task": "solve"}
+        if edit:
+            args["files"] = ["sample.txt"]
+        with responses([("qcodex", args)]) as (requests, provider):
+            result = subprocess.run(
+                [
+                    os.environ["CODEX_BIN"],
+                    "--no-daemon",
+                    *provider,
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--no-subagents",
+                    "--cd",
+                    str(self.home),
+                    "--json",
+                    "-",
+                ],
+                input="Test",
+                capture_output=True,
+                env=self.env,
+                cwd=self.home.parent,
+                timeout=45,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(requests), 2)
+            tools = json.dumps(requests[0]["tools"])
+            self.assertIn('"name": "qcodex"', tools)
+            self.assertNotIn("pcc_prepare", tools)
+            self.assertNotIn(self.env["QCODEX_LAUNCHER_BIN"], json.dumps(requests))
+            self.assertIn("Fixture confirmed", json.dumps(requests[-1]["input"]), result.stdout)
+            if edit:
+                self.assertIn("+UPDATED-EVIDENCE-619", json.dumps(requests[-1]["input"]))
 
     def _goal_handoff(self):
         calls = [

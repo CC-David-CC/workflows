@@ -2,6 +2,24 @@
 
 One agent can explore several answers, follow an idea for multiple turns, and bring selected findings back to an earlier point. [Qcodex](https://github.com/CC-David-CC/codex/tree/workflows/catalog-receipts/qcodex) owns the conversations and native forks. [Private Context COW](https://github.com/CC-David-CC/Private_Context_COW/tree/qwen4/4k-image-default) serves the models, manages the cache and reports usage. Workflows keeps a local index of names, turns, evidence and receipts.
 
+## Use Qcodex from ordinary Codex
+
+Once connected, start `codex` in your project and describe the work.
+
+> Fix the off-by-one error in pagination and test exact multiples.
+
+Astra and other Codex models can choose the `qcodex` tool for a local investigation, second opinion or implementation. To request it explicitly, add “Use the local model.” Workflows handles context preparation, forks and limits. Qcodex can write selected files in a private copy and check them there. Codex receives the diff and evidence, reviews the result and applies accepted changes with its own permissions.
+
+For a new machine, set up [Qcodex](https://github.com/CC-David-CC/codex/tree/workflows/catalog-receipts/qcodex) and its WebOS account on Linux or WSL 2. From this checkout, run the following once with Python 3.11+ and uv.
+
+```bash
+uv sync --locked
+.venv/bin/workflows doctor
+.venv/bin/workflows connect --tools
+```
+
+Start a fresh Codex session. The optional MCP server starts without calling the model. Tasks can send selected content to your PCC service, consume CC and return results to the driving model. Omit `--tools` during setup for text alone. See [what the tool can read, write and spend](docs/branches.md#ordinary-codex-sessions).
+
 ## Start in Qcodex
 
 Use Linux or WSL 2 with Python 3.11+, uv and a paired [Qcodex release with workflow support](https://github.com/CC-David-CC/codex/tree/a58f7f5575d8625346ca471badb408fa64697bc6/qcodex). Set up the WebOS account in Qcodex. Run these commands in this checkout.
@@ -88,11 +106,11 @@ workflows graph --graph dates --html dates.html
 
 The private HTML file works offline. Select a passage to draft a new fork with exact quotes. The page never submits requests. For an illustrative graph without any model calls, run `python examples/preview.py demo.html`. To execute a JSON plan, use `workflows run --graph calendar examples/review.json`.
 
-## Drive local inference from OpenAI Codex
+## Control the graph explicitly from OpenAI Codex
 
 [Delegate a bounded goal, compare branches and review proposed changes](docs/branches.md)
 
-Run this in the project you want Qcodex to inspect. The launcher configures MCP only for this Codex process. Choose a fresh graph name for a new assignment.
+Use this advanced launcher for direct control of the graph, worker and budgets. It replaces the ordinary one-tool registration for this process. Choose a fresh graph name for a new assignment.
 
 ```bash
 QCODEX_WORKFLOW_MODEL=nemochonk-llm-60-gpu workflows codex --graph review --tools

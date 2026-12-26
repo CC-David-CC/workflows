@@ -9,6 +9,8 @@
 
 Qcodex can run by itself. With Workflows installed, a single agent can explore a graph of Qcodex turns. Clients use the same launcher, WebOS account and catalog. A graph branch can inspect local files under the read-only sandbox when the user supplies `--tools`. Use a working chat for edits and explicitly save the answer or a quote.
 
+In [ordinary Codex sessions](branches.md#ordinary-codex-sessions), the driving agent can also send a task and selected paths to Qcodex. Workflows writes the proposed files in a private directory. A native fork checks that copy. Codex reviews the diff and controls edits to the actual workspace.
+
 ## Live prefix check
 
 After a completed chat turn, anchor it, ask for a label in the history, then ask a second fork to read a file with `--tools`. Run a look-ahead from the original anchor. In one live run, the following percentages came from the turn receipts. The tool turn covered the request for a command and the answer after it ran. The final revision returned to the original anchor with the proposal and critique as evidence.

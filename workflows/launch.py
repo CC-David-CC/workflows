@@ -1,11 +1,21 @@
-"""Per-process Codex configuration. Leave both clients' saved settings alone."""
+"""Install the single Codex tool once or launch a process with explicit graph controls."""
 
 import json
 import os
 import sys
+import tempfile
+import tomllib
 from pathlib import Path
 
 from .runtime import Limits, WorkflowError
+
+MCP_ENV = [
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "QCODEX_WORKFLOW_MODEL",
+    "QCODEX_LAUNCHER_BIN",
+]
 
 # Qcodex parses its own options until the first native Codex argument.
 QCODEX_OPTIONS = {
@@ -20,6 +30,64 @@ QCODEX_OPTIONS = {
     "--context-window",
     "--compact-at",
 }
+
+
+def connect(*, allow_tools=False):
+    """Add only our server. Preserve unrelated TOML, comments and the caller's approval policy."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = home / "config.toml"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise WorkflowError("Expected a regular Codex config.toml.")
+    original = path.read_bytes() if path.exists() else b""
+    args = ["-I", "-m", "workflows", "assist"]
+    if allow_tools:
+        args.append("--tools")
+    config = dict(
+        command=sys.executable,
+        args=args,
+        env_vars=MCP_ENV,
+        startup_timeout_sec=30,
+        tool_timeout_sec=1800,
+    )
+    result = dict(
+        server="workflows",
+        command="codex",
+        access="read" if allow_tools else "text",
+        private_edits=allow_tools,
+    )
+    try:
+        settings = tomllib.loads(original.decode())
+        servers = settings.setdefault("mcp_servers", {})
+        if "workflows" in servers:
+            if servers["workflows"] == config:
+                return dict(status="connected", **result)
+            raise WorkflowError("Codex already has a different workflows server. Left it unchanged.")
+        servers["workflows"] = config
+        # FastMCP can take over a second to import on a cold start. Give the
+        # optional catalog time to arrive without making it a login dependency.
+        prefix = b""
+        if "mcp_optional_startup_grace_ms" not in settings:
+            settings["mcp_optional_startup_grace_ms"] = 4000
+            prefix = b"mcp_optional_startup_grace_ms = 4000\n"
+        block = "\n[mcp_servers.workflows]\n" + "".join(
+            f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in config.items()
+        )
+        updated = prefix + original + block.encode()
+        if tomllib.loads(updated.decode()) != settings:
+            raise WorkflowError("Could not preserve existing Codex settings.")
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise WorkflowError("Cannot add the server to this TOML layout. Left it unchanged.") from exc
+    with tempfile.NamedTemporaryFile(dir=home, delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        staged.write_bytes(updated)
+        if path.is_symlink() or (path.read_bytes() if path.exists() else b"") != original:
+            raise WorkflowError("Codex settings changed during setup. Run connect again.")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+    return dict(status="connected", **result)
 
 
 def client_args(
@@ -78,7 +146,8 @@ def client_args(
         + ",args="
         + json.dumps(mcp_args, ensure_ascii=False)
         + workspace
-        + ',env_vars=["XDG_CONFIG_HOME","XDG_DATA_HOME","QCODEX_WORKFLOW_MODEL","QCODEX_LAUNCHER_BIN"]'
+        + ",env_vars="
+        + json.dumps(MCP_ENV)
         + ",startup_timeout_sec=30,tool_timeout_sec=1800,required=true"
         + approvals
         + "}"
