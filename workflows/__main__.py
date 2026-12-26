@@ -1,0 +1,230 @@
+"""Run a graph, expose tools over stdio, or launch Qcodex (the default) or Codex."""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from .graph import graph, selected
+from .images import gallery, originals
+from .launch import launch
+from .plan import Plan
+from .runtime import Limits, WorkflowError, check_service, connect, open_run
+
+EXISTING = {"status", "resume", "graph", "fork"}
+
+
+def parser():
+    root = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = root.add_subparsers(dest="command", required=True)
+    for name, help_text in {
+        "codex": "Launch Codex with native PCC tools and a Qcodex advisor",
+        "qcodex": "Launch Qcodex with native PCC tools",
+        "run": "Execute a JSON plan directly on PCC",
+        "prepare": "Create one shared PCC context with optional images",
+        "fork": "Continue a node or bring selected evidence back to an earlier point",
+        "gallery": "Explore many images in native groups of up to eight",
+        "graph": "Browse saved context and evidence links offline",
+        "serve": "Serve tools over MCP stdio",
+        "status": "Inspect local receipts, optionally by fork name",
+        "resume": "Recover a named pending operation",
+        "probe": "Run one S³ development exercise on PCC",
+        "doctor": "Check the configured PCC service without inference",
+    }.items():
+        cmd = commands.add_parser(name, help=help_text, allow_abbrev=False)
+        if name == "doctor":
+            continue
+        cmd.add_argument(
+            "--state",
+            type=Path,
+            required=name in EXISTING,
+            help="Private state directory. Defaults to a new local run.",
+        )
+        if name not in EXISTING:
+            cmd.add_argument("--branches", type=int, help="Maximum number of forks, default 12")
+            cmd.add_argument(
+                "--tokens", type=int, help="Aggregate reserved PCC output tokens, default 16384"
+            )
+            cmd.add_argument("--chunk", type=int, help="PCC generation request size, default 512")
+        if name in ("codex", "serve"):
+            if name == "codex":
+                cmd.add_argument(
+                    "--no-qcodex",
+                    action="store_false",
+                    dest="with_qcodex",
+                    help="Expose only single-agent PCC tools",
+                )
+            else:
+                cmd.add_argument("--with-qcodex", action="store_true", help="Allow one Qcodex turn")
+            cmd.add_argument("--qcodex-model", help="Qcodex model for the advisor")
+        if name in ("prepare", "run", "codex", "qcodex", "fork"):
+            cmd.add_argument(
+                "--image",
+                type=Path,
+                action="append",
+                default=[],
+                help="Explicit local PNG or JPEG in the shared context. Repeat up to eight times.",
+            )
+            if name not in ("run", "fork"):
+                cmd.add_argument("--context", required=name == "prepare", help="Shared context for PCC")
+        if name in ("codex", "qcodex"):
+            cmd.add_argument(
+                "--allow-pcc", action="store_true", help="Preapprove PCC tools for this session"
+            )
+            cmd.add_argument("args", nargs=argparse.REMAINDER, help="Pass client arguments after --")
+        elif name == "run":
+            cmd.add_argument("plan", type=Path)
+        elif name == "gallery":
+            cmd.add_argument("paths", nargs="+", type=Path)
+            cmd.add_argument("--context", help="Shared context for a new gallery")
+            cmd.add_argument("--question", required=True, help="Question for each group")
+            cmd.add_argument("--from", dest="source", default="base")
+            cmd.add_argument("--prefix", default="images")
+            cmd.add_argument("--batch-size", type=int, default=8)
+            cmd.add_argument("--max-tokens", type=int, default=512)
+            cmd.add_argument(
+                "--chain", action="store_true", help="Keep previous images in the next group's context"
+            )
+        elif name == "probe":
+            cmd.add_argument("skill")
+            cmd.add_argument("--index", type=int, default=0)
+            cmd.add_argument("--seed", type=int, default=0)
+            cmd.add_argument("--max-tokens", type=int, default=1024)
+        elif name in ("status", "graph"):
+            cmd.add_argument("name", nargs="?")
+            if name == "graph":
+                cmd.add_argument("--html", type=Path, help="Write a private, interactive offline graph")
+        elif name in ("resume", "fork"):
+            cmd.add_argument("name")
+            if name == "fork":
+                cmd.add_argument("prompt")
+                cmd.add_argument("--from", dest="source", default="base")
+                cmd.add_argument("--evidence", action="append", default=[], metavar="NAME")
+                cmd.add_argument(
+                    "--quote", action="append", nargs=2, default=[], metavar=("NAME", "EXCERPT")
+                )
+                cmd.add_argument("--max-tokens", type=int, default=1024)
+    return root
+
+
+def new_state():
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "workflows"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=root)).absolute()
+
+
+def run(args):
+    cmd = args.command
+    if cmd == "doctor":
+        with tempfile.TemporaryDirectory() as temp:
+            return check_service(*connect(Path(temp)))
+    state = args.state.expanduser().absolute() if args.state else new_state()
+    exists = (state / "ledger/events.bwl").is_file()
+    if cmd in EXISTING and not exists:
+        raise WorkflowError("No workflow ledger in the specified state directory.")
+    if cmd in ("graph", "status"):
+        with open_run(state, offline=True) as session:
+            if cmd == "status":
+                return session.status(args.name)
+            data = graph(session, args.name, details=bool(args.html))
+            if args.html:
+                from .viewer import export
+
+                return export(data, args.html)
+            return data
+    limits = Limits()
+    if exists:
+        with open_run(state, offline=True) as session:
+            limits = session.limits
+    limits = Limits(
+        **{
+            k: getattr(args, k, None) if getattr(args, k, None) is not None else getattr(limits, k)
+            for k in ("branches", "tokens", "chunk")
+        }
+    )
+    options = dict(
+        with_qcodex=getattr(args, "with_qcodex", False),
+        qcodex_model=getattr(args, "qcodex_model", None),
+    )
+    if options["qcodex_model"] and not options["with_qcodex"]:
+        raise WorkflowError("The selected mode does not include the Qcodex advisor.")
+    print(f"Workflows state {state}", file=sys.stderr, flush=True)
+    if cmd == "serve":
+        from .server import server
+
+        return server(state, limits, **options).run(transport="stdio")
+    if cmd in ("codex", "qcodex"):
+        if args.context is not None or args.image:
+            with open_run(state, limits) as session:
+                session.prepare(
+                    args.context or "Review the attached reference images.", originals(args.image)
+                )
+        tail = args.args[1:] if args.args[:1] == ["--"] else args.args
+        return launch(cmd, tail, state, limits, allow_pcc=args.allow_pcc, **options)
+    with open_run(state, limits) as session:
+        if cmd == "run":
+            return Plan.model_validate_json(args.plan.read_bytes()).execute(
+                session, originals(args.image)
+            )
+        if cmd == "prepare":
+            return session.prepare(args.context, originals(args.image))
+        if cmd == "fork":
+            return session.fork(
+                args.name,
+                args.prompt,
+                args.source,
+                args.max_tokens,
+                selected(args.evidence, args.quote),
+                images=originals(args.image),
+            )
+        if cmd == "gallery":
+            return gallery(
+                session,
+                args.paths,
+                args.question,
+                context=args.context,
+                source=args.source,
+                prefix=args.prefix,
+                batch_size=args.batch_size,
+                max_tokens=args.max_tokens,
+                chain=args.chain,
+            )
+        if cmd == "probe":
+            from .probe import probe
+
+            return probe(session, args.skill, args.index, args.seed, args.max_tokens)
+        if cmd == "resume":
+            return session.resume(args.name)
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] == "--":
+        argv.insert(0, "qcodex")
+    args = parser().parse_args(argv)
+    try:
+        result = run(args)
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=True, indent=2))
+            if result.get("status") in {"fail", "unavailable", "incomplete", "budget_exhausted"}:
+                return 1
+        return 0
+    except (WorkflowError, FileNotFoundError, FileExistsError) as exc:
+        print(f"workflows error — {exc}", file=sys.stderr)
+    except ValidationError as exc:
+        print(exc.json(include_input=False, include_context=False), file=sys.stderr)
+    except Exception as exc:
+        print(
+            f"workflows error — {type(exc).__name__}. Check the BranchWrite connection "
+            "and inspect the original run before retrying.",
+            file=sys.stderr,
+        )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,21 @@
+{
+  "context": "A calendar imports all-day events with an inclusive start date and an exclusive end date. An event recorded from July 18 through the exclusive date July 20 appears on three days. Review the date handling.",
+  "forks": [
+    {
+      "name": "diagnosis",
+      "prompt": "Explain the likely cause and suggest a minimal fix.",
+      "max_tokens": 512
+    },
+    {
+      "name": "tests",
+      "prompt": "Propose independent boundary tests that would catch this regression.",
+      "max_tokens": 512
+    },
+    {
+      "name": "challenge",
+      "source": "diagnosis",
+      "prompt": "Check your fix against an event spanning a daylight saving transition.",
+      "max_tokens": 512
+    }
+  ]
+}

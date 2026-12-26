@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cc-workflows"
+version = "0.1.0"
+description = "Use BranchWrite workflows and native PCC forks from Codex and Qcodex"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "branchwrite @ git+https://github.com/CC-David-CC/branchwrite.git@1aaa28e968bdad83a364f055c46ea5f3e0d32874",
+  "mcp==1.30.0",
+  "pydantic>=2.11,<3",
+  "skills-cubed @ git+https://github.com/CC-David-CC/sss.git@558d4f3e9d5502c37d5c8265e89501bd94de6579",
+]
+
+[project.scripts]
+workflows = "workflows.__main__:main"
+workflows-client = "workflows.release:main"
+
+[tool.setuptools]
+packages = ["workflows"]
+
+[dependency-groups]
+dev = [
+    "jinja2>=3.1.6",
+    "regex>=2026.12.25",
+    "ruff>=0.17.8",
+]
+
+[tool.setuptools.package-data]
+workflows = ["viewer.html"]
+
+[tool.ruff]
+line-length = 104
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

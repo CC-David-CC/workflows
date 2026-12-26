@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Native PCC service and BranchWrite client, deterministic CPU inference.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+revision=0c87f776177348345c08faff9c840d56bd05702c
+if [[ -z ${PCC_ROOT:-} ]]; then
+    PCC_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/workflows/pcc-$revision"
+    if [[ ! -d "$PCC_ROOT/.git" ]]; then
+        mkdir -p "$(dirname "$PCC_ROOT")"
+        git clone --filter=blob:none --no-checkout --single-branch --branch qwen4/4k-image-default \
+            https://github.com/CC-David-CC/Private_Context_COW.git "$PCC_ROOT"
+        git -C "$PCC_ROOT" sparse-checkout set serve tools experimental/branching_context/src \
+            experimental/branching_context/tests/implementation
+        git -C "$PCC_ROOT" checkout --detach "$revision"
+    fi
+    test "$(git -C "$PCC_ROOT" rev-parse HEAD)" = "$revision"
+fi
+PCC_ROOT="$(cd "$PCC_ROOT" && pwd)"
+test -f "$PCC_ROOT/serve/test_cow_vision_text_flow.py"
+uv sync --locked
+export PYTHONPATH="$PCC_ROOT:$PCC_ROOT/experimental/branching_context/src:$PCC_ROOT/experimental/branching_context/tests/implementation:$PWD/tests"
+.venv/bin/ruff check workflows tests examples
+.venv/bin/ruff format --check workflows tests examples
+.venv/bin/python -B -m unittest discover -s tests -v

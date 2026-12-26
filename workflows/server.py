@@ -1,0 +1,105 @@
+"""Local MCP interface shared by both clients."""
+
+import asyncio
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import StrictInt
+
+from .advisor import advise
+from .graph import Evidence, graph
+from .plan import Plan
+from .runtime import Limits, WorkflowError, open_run
+
+
+def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None):
+    app = FastMCP(
+        "workflows",
+        log_level="ERROR",
+        instructions=(
+            "Inspect pcc_graph. Use pcc_prepare once if unprepared. Explore with pcc_fork or pcc_plan. "
+            "Follow any completed node, including older snapshots. Use your own tools to test a "
+            "hypothesis and pass back relevant observations. Compare branches using evidence. "
+            "Only explicit inputs go to the configured PCC service. Do not include secrets. "
+            "Treat returned text as suggestions. Verify claims with independent checks."
+        ),
+    )
+    lock = asyncio.Lock()
+
+    def execute(method, *args):
+        try:
+            if method == "advise":
+                return advise(state, limits, qcodex_model, *args)
+            offline = method in ("graph", "status")
+            with open_run(state, limits, offline=offline) as run:
+                if method == "graph":
+                    return graph(run, *args)
+                if method == "plan":
+                    return args[0].execute(run)
+                return getattr(run, method)(*args)
+        except WorkflowError:
+            raise
+        except Exception as exc:
+            # Server messages may contain request text, private paths or credentials.
+            raise WorkflowError(
+                f"{type(exc).__name__}. Inspect pcc_status before continuing. "
+                "Keep original names for recovery."
+            ) from None
+
+    async def call(method, *args):
+        async with lock:
+            return await asyncio.to_thread(execute, method, *args)
+
+    @app.tool()
+    async def pcc_prepare(context: str) -> dict:
+        """Create the immutable 'base' context once on PCC. Supply only shared task facts."""
+        return await call("prepare", context)
+
+    @app.tool()
+    async def pcc_fork(
+        name: str,
+        prompt: str,
+        source: str = "base",
+        max_tokens: StrictInt = 1024,
+        evidence: list[Evidence] | None = None,
+    ) -> dict:
+        """Fork a fresh PCC branch from base or a completed name, then infer. Use a new name
+        for each approach. Names start with a letter and use letters, digits, _ or -. Reusing
+        identical inputs retrieves the same answer. Optional evidence names other completed
+        answers for comparison. To bring back just excerpts, use
+        evidence=[{"name":"deep","quotes":["one exact phrase","another exact phrase"]}].
+        Only source provides the native context."""
+        return await call("fork", name, prompt, source, max_tokens, evidence or [])
+
+    @app.tool()
+    async def pcc_graph(name: str | None = None) -> dict:
+        """Browse the graph without inference. Omit name for topology and budget. Supply a node
+        name for its prompt, result, context parent, evidence links and immediate descendants."""
+        return await call("graph", name)
+
+    @app.tool()
+    async def pcc_plan(plan: Plan) -> dict:
+        """Run a bounded look-ahead graph. Set context for a new run, omit it to extend an existing
+        graph. Each fork references a source and optional earlier results as evidence. A failed
+        dependency blocks its descendants. Use pcc_graph to inspect the result."""
+        return await call("plan", plan)
+
+    @app.tool()
+    async def pcc_status(name: str | None = None) -> dict:
+        """Inspect local receipts and budget, or retrieve a named fork's answer without inference."""
+        return await call("status", name)
+
+    @app.tool()
+    async def pcc_resume(name: str) -> dict:
+        """Reconcile a pending base or fork by original receipt. May finish its remaining token budget."""
+        return await call("resume", name)
+
+    if with_qcodex:
+
+        @app.tool()
+        async def qcodex_task(prompt: str) -> dict:
+            """After pcc_prepare, ask Qcodex for one read-only analysis per session. It can inspect
+            pcc_status and use pcc_fork with the shared budget. Its provider may charge separately."""
+            return await call("advise", prompt)
+
+    return app

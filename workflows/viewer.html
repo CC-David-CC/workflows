@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Workflows · PCC graph</title>
+<style>
+*{box-sizing:border-box}
+:root{font:15px/1.55 system-ui,sans-serif;color:#182a36;background:#f4f6f7;--ink:#112d3b;--teal:#006d64;--line:#cedae0}
+body{margin:0}
+header,.row{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header{background:var(--ink);color:#fff;padding:16px 4vw}
+header strong{letter-spacing:-.6px;font-size:20px}
+header span{font-size:13px;color:#ccdddf}
+header b{margin-left:auto;color:#93e3cd;font-size:13px}
+main{max-width:1580px;margin:auto;padding:18px 4vw 40px}
+h1,h2,p{margin:0}h1{letter-spacing:-.7px;font-size:23px;margin-right:auto}h2{font-size:18px;overflow-wrap:anywhere}
+.row{gap:10px}.muted,small{color:#526a78;font-size:13px}
+.legend{height:2px;width:25px;background:#3b7781}.legend.alt{background:transparent;border-top:2px dashed #ab6217}
+#scroll{margin:12px 0 18px;overflow:auto;max-height:46vh;border:1px solid var(--line);background:radial-gradient(#d2dde3 .9px,transparent 1px) 0 0 / 18px 18px,#fafdff;border-radius:14px}
+#map{position:relative}svg{position:absolute;inset:0}
+button,select,input,textarea{font:inherit;border:1px solid #b7c7ce;border-radius:7px;padding:7px 11px;background:white;color:var(--ink);min-width:0}
+button{cursor:pointer;font-weight:600;font-size:14px}button:hover{border-color:var(--teal);background:#f0fbf8}
+button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #e2a333}
+button:disabled{cursor:default;opacity:.55}
+.node{width:174px;height:74px;position:absolute;text-align:left;box-shadow:0 2px 5px #152f4010;border-radius:10px;padding:10px 13px}
+.node strong,.node small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.node strong{font-size:16px}
+.node[aria-pressed=true]{border:2px solid var(--teal);background:#e5faf2;box-shadow:0 0 0 4px #006d6414}
+.node[aria-pressed=true] strong{color:#00564c}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
+section{min-width:0;background:#fff;border:1px solid var(--line);border-radius:14px;padding:20px}
+label,.tag{display:block;margin-top:14px;font-size:12px;letter-spacing:.45px;font-weight:700;color:#435968;text-transform:uppercase}
+input,textarea,select{width:100%;margin-top:4px}textarea{resize:vertical}
+pre{font:inherit;margin:7px 0 12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:38vh;overflow:auto}
+.primary{color:white;background:var(--teal);border-color:var(--teal)}.primary:hover{background:#00564c}
+#answer{padding:14px;background:#f3f7f9;border-radius:9px}
+#draft{font:13px/1.55 ui-monospace,monospace;background:#f3f7f9;min-height:125px}
+#quotes div{padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#quotes button{margin-right:10px;padding:1px 7px}
+#notice{color:#9b4c0a;font-size:13px;margin-top:10px}
+#links{margin-top:12px}
+@media(max-width:800px){.grid{grid-template-columns:minmax(0,1fr)}section{padding:15px}header b{margin-left:0}}
+</style>
+<header><strong>Workflows</strong><span>Private Context COW</span><b id="badge">Offline snapshot</b></header>
+<main>
+<div class="row"><h1>Exploration graph</h1><i class="legend"></i>Context <i class="legend alt"></i>Evidence</div>
+<p class="muted" id="summary"></p>
+<div id="scroll"><div id="map"><svg id="lines" aria-hidden="true"></svg></div></div>
+<div class="grid">
+<section><h2 id="title"></h2><small id="status"></small>
+<div class="tag" id="kind"></div><pre id="prompt"></pre>
+<div id="response"><div class="tag">Saved answer</div><pre id="answer"></pre>
+<div class="row"><button id="add">Keep selected text</button><button id="all">Keep full answer</button></div>
+<p id="notice" role="status"></p></div>
+<div id="links" class="row"></div><div id="incoming"></div>
+</section>
+<section><h2>Draft a fork</h2><p class="muted">Choose a context and bring back only the findings you need.</p>
+<div class="grid"><div><label for="source">Context parent</label><select id="source"></select></div>
+<div><label for="name">New node</label><input id="name" maxlength="48" value="revision"></div></div>
+<div class="tag">Selected evidence</div><div id="quotes"></div>
+<label for="question">Question</label><textarea id="question" rows="2" placeholder="How does this change the original plan?"></textarea>
+<label for="draft">pcc_fork arguments</label><textarea readonly id="draft" rows="6"></textarea>
+<div class="row"><button id="copy" class="primary">Copy request</button><small id="note" role="status">Nothing is sent from this page.</small></div>
+</section></div></main>
+<script id="graph" type="application/json">GRAPH_DATA</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const data=JSON.parse($("graph").textContent);
+const nodes=new Map(data.nodes.map(n=>[n.name,n])), positions=new Map(), levels=new Map();
+const kept=new Map();
+let current;
+function el(tag,text){const child=document.createElement(tag);child.textContent=text;return child}
+function button(text,action){const child=el("button",text);child.onclick=action;return child}
+if(data.demo)$("badge").textContent="Example · illustrative answers";
+$("summary").textContent=data.nodes.length+" checkpoints · "+data.reserved_tokens.toLocaleString()+" of "+data.limits.tokens.toLocaleString()+" output tokens reserved";
+for(const n of data.nodes){
+ if(!levels.has(n.depth))levels.set(n.depth,[]);
+ levels.get(n.depth).push(n);
+ if(["ready","complete"].includes(n.status))$("source").add(new Option(n.name,n.name));
+}
+const columns=[...levels.keys()].sort((a,b)=>a-b);
+const height=Math.max(...[...levels.values()].map(l=>l.length))*112+64;
+const width=columns.length*244-20;
+$("map").style.width=width+"px";$("map").style.height=height+"px";
+$("lines").setAttribute("width",width);$("lines").setAttribute("height",height);
+columns.forEach((d,x)=>levels.get(d).forEach((n,y)=>{
+ const left=25+x*244, top=height/2+(y-(levels.get(d).length-1)/2)*112-37;
+ const b=button("",()=>show(n.name));b.className="node";b.title=n.name;
+ b.append(el("strong",n.name),el("small",n.status+(n.consumed_tokens?" · "+n.consumed_tokens+" tokens":"")));
+ b.style.left=left+"px";b.style.top=top+"px";$("map").append(b);
+ positions.set(n.name,{x:left,y:top+37,b});
+}));
+const lines=data.edges.map(e=>{
+ const a=positions.get(e.from),b=positions.get(e.to),x=a.x+174,y=a.y,t=b.x,u=b.y;
+ const curve=document.createElementNS("http://www.w3.org/2000/svg","path");
+ const path=t-x>100?"M"+x+" "+y+" C"+(x+36)+" "+y+" "+(x+16)+" 13 "+(x+55)+" 13 H"+(t-55)+" C"+(t-16)+" 13 "+(t-36)+" "+u+" "+t+" "+u:
+ "M"+x+" "+y+" C"+(x+40)+" "+y+" "+(t-40)+" "+u+" "+t+" "+u;
+ curve.setAttribute("d",path);curve.setAttribute("fill","none");
+ curve.setAttribute("stroke",e.kind==="fork"?"#3b7781":"#ab6217");
+ if(e.kind==="evidence")curve.setAttribute("stroke-dasharray","6 4");
+ $("lines").append(curve);return {e,curve};
+});
+function show(key){
+ current=nodes.get(key);
+ for(const [name,pos] of positions)pos.b.setAttribute("aria-pressed",String(key===name));
+ positions.get(key).b.scrollIntoView({block:"nearest",inline:"nearest"});
+ $("title").textContent=key;$("status").textContent=current.status+(current.snapshot?" · snapshot "+current.snapshot.slice(0,12):"");
+ $("kind").textContent=key==="base"?"Shared context":"Question";
+ $("prompt").textContent=current.context||current.prompt||"";
+ $("answer").textContent=current.text||"";
+ $("response").hidden=!current.text;$("notice").textContent="";
+ $("links").replaceChildren();$("incoming").replaceChildren();
+ for(const {e,curve} of lines){
+  const linked=e.from===key||e.to===key;
+  curve.setAttribute("stroke-width",linked?"2.7":"1.6");curve.setAttribute("opacity",linked?"1":".52");
+  if(!linked)continue;
+  const other=e.from===key?e.to:e.from;
+  $("links").append(button(e.kind+(e.from===key?" → ":" ← ")+other,()=>show(other)));
+  if(e.to===key&&e.quotes)for(const q of e.quotes)$("incoming").append(el("pre",e.from+" · “"+q+"”"));
+ }
+}
+function refresh(){
+ const picks=[];$("quotes").replaceChildren();
+ for(const [name,quotes] of kept){
+  picks.push(quotes?{name,quotes}:name);
+  (quotes||["Full answer"]).forEach((q,i)=>{
+   const line=el("div","");
+   const del=button("×",()=>{if(!quotes||quotes.length===1)kept.delete(name);else quotes.splice(i,1);refresh()});
+   del.ariaLabel="Remove selection from "+name;
+   line.append(del,el("strong",name+" · "),document.createTextNode(q));$("quotes").append(line);
+  });
+ }
+ if(!picks.length)$("quotes").append(el("small","Highlight a passage in a saved answer to include it here."));
+ const args={source:$("source").value,name:$("name").value,prompt:$("question").value,evidence:picks};
+ const error=!args.source?"No completed parent in this view.":kept.has(args.source)?"Choose a different parent. Its own answer is already in context.":
+ nodes.has(args.name)||!(/^[A-Za-z][A-Za-z0-9_-]{0,47}$/).test(args.name)?"Choose a valid unused node name.":!args.prompt.trim()?"Add a question to finish the draft.":"";
+ $("draft").value=JSON.stringify(args,null,2);$("copy").disabled=!!error;$("note").textContent=error||"Nothing is sent from this page.";
+}
+$("add").onmousedown=e=>e.preventDefault();
+$("add").onclick=()=>{
+ const s=getSelection(),text=s.toString();
+ if(!text.trim()||!$("answer").contains(s.anchorNode)||!$("answer").contains(s.focusNode)){
+  $("notice").textContent="Select a passage inside the saved answer first.";return;
+ }
+ const q=kept.get(current.name)||[];
+ if(!q.includes(text))q.push(text);
+ kept.set(current.name,q);$("notice").textContent="Passage added.";s.removeAllRanges();refresh();
+};
+$("all").onclick=()=>{kept.set(current.name,null);$("notice").textContent="Full answer added.";refresh()};
+for(const k of ["name","source","question"])$(k).oninput=refresh;
+$("copy").onclick=async()=>{
+ try{await navigator.clipboard.writeText($("draft").value);$("note").textContent="Copied. No inference requested."}
+ catch{$("draft").select();$("note").textContent="Use your browser’s copy command."}
+};
+show(data.focus||data.nodes[0].name);refresh();
+</script>
+</html>

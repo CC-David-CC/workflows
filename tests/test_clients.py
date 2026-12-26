@@ -1,0 +1,349 @@
+"""Protocol tests. Only the final optional tests need installed client executables."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from peer import peer
+
+from workflows.advisor import _turn, advise
+from workflows.launch import client_args
+from workflows.runtime import Limits, WorkflowError, open_run
+
+
+class ClientTests(unittest.TestCase):
+    def test_qcodex_options_first_and_session_only_approvals(self):
+        native = ["exec", "--no-subagents", "A prompt with -m in it"]
+        options = ["--app", "word", "-m", "worker", "--thinking=low", "--compact-at", "40000"]
+        cmd = client_args(
+            "qcodex", options + native, Path('/tmp/"example folder"'), Limits(), allow_pcc=True
+        )
+        self.assertEqual(cmd[: len(options) + 1], ["qcodex", *options])
+        self.assertEqual(cmd[-len(native) :], native)
+        config = tomllib.loads(cmd[cmd.index("-c") + 1])["mcp_servers"]["workflows"]
+        self.assertEqual(len(config["tools"]), 6)
+        self.assertNotIn("qcodex_task", config["tools"])
+        self.assertNotIn("--with-qcodex", config["args"])
+        self.assertNotIn("env", config)
+        self.assertIn("BW_COW_API_KEY", config["env_vars"])
+        self.assertIn('/tmp/"example folder"', config["args"])
+        self.assertNotIn("approval_mode", str(client_args("codex", [], Path("/state"), Limits())))
+
+    def test_mcp_stdio(self):
+        async def requests(state):
+            env = {k: os.environ[k] for k in ("BW_COW_API_KEY", "BW_COW_CONNECTION")}
+            peer_args = StdioServerParameters(
+                command=sys.executable,
+                args=["-I", "-m", "workflows", "serve", "--state", state],
+                env=env,
+            )
+            async with stdio_client(peer_args) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                names = {tool.name for tool in (await session.list_tools()).tools}
+                self.assertEqual(
+                    names,
+                    {"pcc_prepare", "pcc_fork", "pcc_plan", "pcc_status", "pcc_resume", "pcc_graph"},
+                )
+                response = await session.call_tool(
+                    "pcc_plan",
+                    {
+                        "plan": {
+                            "context": "A task",
+                            "forks": [{"name": "alpha", "prompt": "A question"}],
+                        }
+                    },
+                )
+                self.assertFalse(response.isError, response.content)
+                self.assertEqual(json.loads(response.content[0].text)["forks"][0]["text"], "hi")
+                bad = await session.call_tool(
+                    "pcc_fork", {"name": "e", "prompt": "Hi", "max_tokens": True}
+                )
+                self.assertTrue(bad.isError)
+                changed = await session.call_tool("pcc_fork", {"name": "alpha", "prompt": "different"})
+                self.assertTrue(changed.isError)
+                bad_quote = await session.call_tool(
+                    "pcc_fork",
+                    {
+                        "name": "return",
+                        "prompt": "Review",
+                        "evidence": [{"name": "alpha", "quotes": ["invented"]}],
+                    },
+                )
+                self.assertTrue(bad_quote.isError)
+                reply = await session.call_tool(
+                    "pcc_fork",
+                    {
+                        "name": "return",
+                        "prompt": "Review",
+                        "evidence": [{"name": "alpha", "quotes": ["h"]}],
+                    },
+                )
+                self.assertFalse(reply.isError, reply.content)
+                view = await session.call_tool("pcc_graph", {"name": "return"})
+                self.assertEqual(json.loads(view.content[0].text)["edges"][-1]["quotes"], ["h"])
+                status = await session.call_tool("pcc_status", {})
+                self.assertEqual(json.loads(status.content[0].text)["forks"][0]["name"], "alpha")
+
+        with tempfile.TemporaryDirectory() as d, peer(Path(d)) as trace:
+            asyncio.run(requests(str(Path(d) / "state")))
+            self.assertEqual(len(trace), 2)
+
+    def test_usage_requires_a_terminal_answer(self):
+        answer = dict(
+            type="item.completed", item=dict(type="agent_message", text="Progress", phase="commentary")
+        )
+        usage = dict(type="turn.completed", usage={"input_tokens": 42, "output_tokens": 7})
+        events = [dict(type="turn.started"), answer, usage]
+
+        def result():
+            return _turn(b"\n".join(json.dumps(row).encode() for row in events))
+
+        with self.assertRaises(WorkflowError):
+            result()
+        answer["item"].update(phase="final_answer", text="Final")
+        self.assertEqual(result()["usage"], usage["usage"])
+        usage["usage"]["output_tokens"] = True
+        with self.assertRaises(WorkflowError):
+            result()
+
+    def test_advisor_does_not_resend_an_interrupted_turn(self):
+        with tempfile.TemporaryDirectory() as d, peer(Path(d)):
+            state = Path(d) / "state"
+            with open_run(state, Limits()) as run:
+                run.prepare("Review")
+            with patch("workflows.advisor._execute", side_effect=TimeoutError) as call:
+                with self.assertRaises(TimeoutError):
+                    advise(state, Limits(), None, "Question")
+                with self.assertRaisesRegex(WorkflowError, "unsettled"):
+                    advise(state, Limits(), None, "Question")
+                self.assertEqual(call.call_count, 1)
+
+    def test_advisor_rejects_incomplete_or_failed_turn(self):
+        events = [
+            dict(type="turn.started"),
+            dict(type="item.completed", item=dict(type="agent_message", text="claimed")),
+        ]
+        for extra in ([], [dict(type="turn.failed")]):
+            with self.assertRaises(WorkflowError):
+                _turn(b"\n".join(json.dumps(row).encode() for row in events + extra))
+
+
+@contextmanager
+def responses(calls):
+    """Drive installed clients with scripted Responses events on a private loopback port."""
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            n = len(requests)
+            requests.append(request)
+            rid = f"resp_{n}"
+            if n < len(calls):
+                tool, args = calls[n]
+                item = dict(
+                    type="function_call",
+                    namespace="mcp__workflows",
+                    name=tool,
+                    call_id=f"call_{n}",
+                    arguments=json.dumps(args),
+                    id=f"fc_{n}",
+                )
+            else:
+                item = dict(
+                    type="message",
+                    role="assistant",
+                    id="final",
+                    content=[dict(type="output_text", text="Fixture completed")],
+                )
+            rows = [
+                dict(type="response.created", response=dict(id=rid)),
+                dict(type="response.output_item.done", item=item),
+                dict(
+                    type="response.completed",
+                    response=dict(
+                        id=rid, usage=dict(input_tokens=10, output_tokens=2, total_tokens=12)
+                    ),
+                ),
+            ]
+            reply = "".join("data: " + json.dumps(row) + "\n\n" for row in rows).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{http.server_port}/v1"
+            yield (
+                requests,
+                [
+                    "-c",
+                    'model_provider="offline"',
+                    "-c",
+                    'model_providers.offline={name="Offline",base_url="'
+                    + url
+                    + '",wire_api="responses",requires_openai_auth=false,'
+                    "request_max_retries=0,stream_max_retries=0}",
+                    "-m",
+                    "fixture",
+                ],
+            )
+        finally:
+            http.shutdown()
+            thread.join(5)
+
+
+class BinaryTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.trace = self.enterContext(peer(root))
+        self.state = root / "state"
+        self.home = root / "home"
+        self.home.mkdir()
+        self.env = {k: os.environ[k] for k in ("BW_COW_API_KEY", "BW_COW_CONNECTION", "PATH")}
+        self.env.update(HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"))
+        (self.home / ".codex").mkdir()
+
+    def install_launcher(self, binary, provider):
+        # Replace only the production gateway launcher. Never touch WebOS or a saved account.
+        wrapper = self.home / "qcodex"
+        wrapper.write_text(
+            f"#!{sys.executable} -I\nimport os,sys\n"
+            f"os.execv({binary!r}, [{binary!r}, *{provider!r}, *sys.argv[1:]])\n"
+        )
+        wrapper.chmod(0o700)
+        self.env["PATH"] = str(self.home) + os.pathsep + self.env["PATH"]
+
+    @unittest.skipUnless(
+        os.environ.get("CODEX_BIN") and os.environ.get("QCODEX_BIN"),
+        "Set both runtime binaries for the nested tool test",
+    )
+    def test_codex_calls_qcodex_which_forks_pcc(self):
+        outer = [
+            ("pcc_prepare", {"context": "Shared example"}),
+            ("qcodex_task", {"prompt": "Review the example"}),
+        ]
+        inner = [("pcc_fork", {"name": "review", "prompt": "What is wrong?"})]
+        with responses(inner) as (child, local), responses(outer) as (parent, driver):
+            self.install_launcher(os.environ["QCODEX_BIN"], local)
+            argv = client_args(
+                os.environ["CODEX_BIN"],
+                [
+                    "--no-daemon",
+                    *driver,
+                    "-c",
+                    'mcp_servers.workflows.tools.qcodex_task.approval_mode="approve"',
+                    "exec",
+                    "--sandbox",
+                    "read-only",
+                    "--ignore-user-config",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--no-subagents",
+                    "--json",
+                    "-",
+                ],
+                self.state,
+                Limits(),
+                with_qcodex=True,
+                allow_pcc=True,
+            )
+            result = subprocess.run(
+                argv,
+                input="Test",
+                capture_output=True,
+                env=self.env,
+                cwd=self.home,
+                timeout=60,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(parent), 3, result.stdout)
+            self.assertEqual(len(child), 2, result.stdout)
+            self.assertEqual(len(self.trace), 1)
+            self.assertIn("Fixture completed", json.dumps(parent[-1]["input"]))
+            self.assertIn("consumed_tokens", json.dumps(child[-1]["input"]))
+            self.assertNotIn("qcodex_task", json.dumps(child[0]["tools"]))
+            with open_run(self.state, Limits()) as run:
+                self.assertEqual(run.status()["qcodex_task"], "Closed")
+                self.assertEqual(run.status("review")["text"], "hi")
+
+    @unittest.skipUnless(os.environ.get("CODEX_BIN"), "Set CODEX_BIN to test the Codex runtime")
+    def test_codex_binary(self):
+        calls = [
+            ("pcc_prepare", {"context": "Shared"}),
+            ("pcc_fork", {"name": "proposal", "prompt": "Review"}),
+        ]
+        with responses(calls) as (requests, provider):
+            argv = client_args(
+                os.environ["CODEX_BIN"],
+                [
+                    "--no-daemon",
+                    *provider,
+                    "exec",
+                    "--sandbox",
+                    "read-only",
+                    "--ignore-user-config",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--no-subagents",
+                    "--json",
+                    "-",
+                ],
+                self.state,
+                Limits(),
+                allow_pcc=True,
+            )
+            result = subprocess.run(
+                argv,
+                input="Test",
+                capture_output=True,
+                env=self.env,
+                cwd=self.home,
+                timeout=45,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(requests), 3)
+            self.assertNotIn(self.env["BW_COW_API_KEY"], json.dumps(requests))
+            self.assertEqual(len(self.trace), 1, result.stdout)
+            self.assertIn("consumed_tokens", json.dumps(requests[-1]["input"]))
+
+    @unittest.skipUnless(os.environ.get("QCODEX_BIN"), "Set QCODEX_BIN to the Qcodex runtime binary")
+    def test_delegated_qcodex_binary(self):
+        binary = os.environ["QCODEX_BIN"]
+        calls = [("pcc_fork", {"name": "review", "prompt": "Study the example"})]
+        with responses(calls) as (requests, provider):
+            self.install_launcher(binary, provider)
+            with patch.dict(os.environ, self.env, clear=True):
+                with open_run(self.state, Limits()) as run:
+                    base = run.prepare("A fixed example")
+                result = advise(self.state, Limits(), None, "Check it")
+                self.assertEqual(result["text"], "Fixture completed")
+                self.assertEqual(advise(self.state, Limits(), None, "Check it"), result)
+                self.assertEqual(len(requests), 2)
+                self.assertNotIn("qcodex_task", json.dumps(requests[0]["tools"]))
+                self.assertNotIn("exec_command", json.dumps(requests[0]["tools"]))
+                self.assertEqual(len(self.trace), 1)
+                with open_run(self.state, Limits()) as run:
+                    self.assertEqual(run.status("review")["source_snapshot"], base["head"]["tip"])
+                    self.assertEqual(run.status()["qcodex_task"], "Closed")
