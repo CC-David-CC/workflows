@@ -10,8 +10,10 @@ import tempfile
 from pathlib import Path
 
 # Compatibility pins for tested launcher layouts.
+PREFIX_LAUNCHER = "70fb437e9ac37c5d5080b8196c1fa4082ff8f8ce516e7acdc44cc4a52a66893b"
 WORKFLOW_LAUNCHER = "a8df86983fc6666360623aa9e70cb1eaa833dfe9c78240d20fbab2bc007c0057"
 LAUNCHERS = {
+    PREFIX_LAUNCHER,
     WORKFLOW_LAUNCHER,
     "d47b628e242ed5b94270ac827f3082de5ec4cfa207866d8f509193bddc260bd9",  # catalog-receipts
     "d3279d75850676266b8bfd1f14d3a9b0997908e8e9567cf296d74abf18a0eeba",  # three-gpu-context

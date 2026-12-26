@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .ahead import ahead
 from .graph import graph, selected
-from .runtime import Limits, WorkflowError, WriterBusy, check_name, check_text, open_run
+from .runtime import Limits, WorkflowError, WriterBusy, check_name, check_text, open_run, request_count
 
 
 def clean(text):
@@ -20,17 +20,37 @@ def clean(text):
 def arguments(text):
     """Parse leading options only. Preserve apostrophes and whitespace in the question."""
     source, name, whole, quotes = "base", None, [], []
+    flags, limits = set(), {}
     while text:
         field, *tail = text.split(maxsplit=1)
+        if field in ("--tools", "--ahead"):
+            flags.add(field)
+            text = tail[0] if tail else ""
+            continue
         if field == "--":
             text = tail[0] if tail else ""
             break
         if not field.startswith("--"):
             break
-        if not tail or field not in ("--from", "--as", "--evidence", "--quote"):
-            raise WorkflowError('Use --from NAME, --as NAME, --evidence NAME, or --quote NAME "text".')
+        if not tail or field not in (
+            "--from",
+            "--as",
+            "--evidence",
+            "--quote",
+            "--max-requests",
+            "--max-tokens",
+        ):
+            raise WorkflowError(
+                "Use --tools, --ahead, --max-requests N, --max-tokens N, --from NAME, "
+                '--as NAME, --evidence NAME or --quote NAME "text".'
+            )
         value, *rest = tail[0].split(maxsplit=1)
         text = rest[0] if rest else ""
+        if field in ("--max-requests", "--max-tokens"):
+            if not value.isdecimal() or len(value) > 7 or int(value) < 1:
+                raise WorkflowError(f"Use a positive integer for {field}.")
+            limits[field[2:].replace("-", "_")] = int(value)
+            continue
         check_name(value)
         if field == "--from":
             source = value
@@ -49,11 +69,26 @@ def arguments(text):
             quotes.append((value, quote))
             text = text[end:].lstrip()
     check_text(text)
+    tools = "--tools" in flags
+    request_count(tools, limits.get("max_requests"))
+    if limits.get("max_tokens", 1) > 16384:
+        raise WorkflowError("Use at most 16384 output tokens per request.")
     evidence = selected(whole, quotes)
     if not name:
-        fingerprint = json.dumps([source, text, evidence]).encode()
+        key = [source, text, evidence] + (["tools"] if tools else [])
+        if limits:
+            key.append(limits)
+        fingerprint = json.dumps(key, sort_keys=bool(limits)).encode()
         name = "aside-" + hashlib.sha256(fingerprint).hexdigest()[:12]
-    return dict(name=name, source=source, prompt=text, evidence=evidence)
+    return dict(
+        name=name,
+        source=source,
+        prompt=text,
+        evidence=evidence,
+        tools=tools,
+        ahead="--ahead" in flags,
+        **limits,
+    )
 
 
 def option(label, detail="", **action):
@@ -146,9 +181,13 @@ def receipt(row):
     usage = row.get("usage")
     if not usage:
         return ""
+    if row.get("error") == "worker_unavailable":
+        return f"{usage['cc']:,} CC · Worker unavailable (HTTP 503). Check /workers before retrying."
     return (
         f"{usage['cc']:,} CC · {usage['reused_tokens']:,}/{usage['input_tokens']:,} input tokens reused "
         f"({usage['reuse_percent']}%) · {usage['accepted']:,} generated"
+        + (f" · {usage['requests']} requests" if usage["requests"] > 1 else "")
+        + (" · older turn without tool manifest" if usage.get("prefix") == "legacy" else "")
     )
 
 
@@ -222,23 +261,31 @@ def route(state, limits, action, *, original=None, thread=None, model=None):
                 return {
                     "body": f"PCC base {base['status']}. Use /tree pcc to explore it.\n" + receipt(base)
                 }
-            if question.startswith("--ahead "):
-                plan = ahead(run, **arguments(question[8:].strip()))
+            request = arguments(question)
+            if request.pop("ahead"):
+                plan = ahead(run, **request)
                 rows = plan["forks"]
             else:
-                request = arguments(question)
                 if run.status()["base"]["status"] == "unprepared":
                     if request["source"] != "base":
                         raise WorkflowError("Prepare a base before referencing another branch.")
                     from .graph import with_evidence
 
                     with_evidence(run, request["prompt"], "base", request["evidence"])
-                    run.prepare("Answer the explicit side questions. State any missing assumptions.")
+                    base = run.prepare(
+                        "Answer the explicit side questions. State any missing assumptions."
+                    )
+                    if base["status"] == "failed":
+                        return {"body": "PCC base failed. " + receipt(base)}
                 rows = [run.fork(**request)]
             lines = [
                 f"{r['source']} → {r['name']} · {r['status']} {r.get('error', '')} {receipt(r)}"
                 for r in rows
             ]
+            if any(r.get("error") == "request_limit" for r in rows):
+                lines.append(
+                    "The model needed another request. Use a new name and raise --max-requests with --tools."
+                )
             if "usage" in run.status("base"):
                 base = run.status("base")
                 lines.insert(0, f"Shared base · {base['status']} " + receipt(base))

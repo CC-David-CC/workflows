@@ -1,11 +1,12 @@
 """Batch input for the same operations exposed individually over MCP."""
 
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .graph import Evidence, names, normalize, passages, validate_evidence
-from .runtime import Run, WorkflowError, check_name, check_text
+from .runtime import Run, WorkflowError, check_name, check_text, request_count
 
 
 class Fork(BaseModel):
@@ -22,9 +23,10 @@ class Plan(BaseModel):
     context: str | None = None
     forks: Annotated[list[Fork], Field(min_length=1, max_length=64)]
 
-    def execute(self, run: Run, images=()):
+    def execute(self, run: Run, images=(), *, tools=False, max_requests=None):
         # Reject an invalid graph, changed request or impossible aggregate budget
         # before the first network call. Context capacity still depends on PCC.
+        capacity = request_count(tools, max_requests)
         available = {"base"}
         if self.context is not None:
             check_text(self.context)
@@ -53,12 +55,15 @@ class Plan(BaseModel):
                 raise WorkflowError("Use distinct names and reference only base or earlier forks.")
             if fork.name in run.jobs:
                 prior = run.inputs(run.jobs[fork.name])
-                if prior["image_ids"] or any(
-                    prior[k] != v for k, v in fork.model_dump(exclude={"name"}).items()
+                if (
+                    prior.get("tool_workspace") != (str(Path.cwd()) if tools else None)
+                    or prior.get("max_requests", 1) != capacity
+                    or prior["image_ids"]
+                    or any(prior[k] != v for k, v in fork.model_dump(exclude={"name"}).items())
                 ):
                     raise WorkflowError("The plan changed an existing fork.")
             else:
-                tokens += fork.max_tokens
+                tokens += capacity * fork.max_tokens
                 branches += 1
             available.add(fork.name)
         if tokens > run.limits.tokens or branches > run.limits.branches:
@@ -73,7 +78,7 @@ class Plan(BaseModel):
             ):
                 answers.append({"name": fork.name, "source": fork.source, "status": "blocked"})
                 continue
-            answer = run.fork(**fork.model_dump())
+            answer = run.fork(**fork.model_dump(), tools=tools, max_requests=capacity)
             answers.append(answer)
             if answer["status"] == "complete":
                 complete.add(fork.name)

@@ -100,11 +100,28 @@ class RuntimeTests(unittest.TestCase):
                 ("id", "mismatch"),
                 ("worker", "different worker"),
                 ("tokens", "overspend"),
+                ("incomplete", "premature"),
+                ("unsettled", "pending"),
             ]:
                 with self.assertRaises(WorkflowError):
                     run.fork(name, case)
                 self.assertNotIn("text", run.status(name))
                 self.assertEqual(run.status(name)["status"], "pending")
+
+    def test_settled_rejection_can_be_recovered_without_rebilling(self):
+        with open_run(self.state) as run:
+            run.prepare("Facts")
+            with self.assertRaises(WorkflowError):
+                run.fork("try1", "reject and drop")
+            for result in (run.resume("try1"), run.fork("try2", "reject")):
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["error"], "worker_unavailable")
+                self.assertEqual(result["usage"]["cc"], 0)
+                self.assertNotIn("text", result)
+            with self.assertRaises(WorkflowError):
+                run.fork("try3", "More", source="try1")
+            self.assertEqual(run.status()["settled_usage"]["cc"], 20)
+            self.assertEqual(len(self.trace), 2)
 
     def test_billed_exhaustion_blocks_only_descendants(self):
         with open_run(self.state) as run:
@@ -175,6 +192,37 @@ class RuntimeTests(unittest.TestCase):
             with open_run(other, offline=True) as reader:
                 self.assertEqual(reader.status("question"), answer)
         self.assertEqual(len(self.trace.rows), 3)
+
+    def test_tool_aside_tracks_cost_working_directory_and_authorization(self):
+        from contextlib import chdir
+
+        (self.root / "fixture.txt").write_text("selected project")
+        with chdir(self.root), open_run(self.state) as run:
+            run.prepare("Facts")
+            row = run.fork("study", "Read fixture", tools=True)
+            self.assertEqual(row["text"], "selected project")
+            self.assertEqual(row["usage"]["requests"], 2)
+            self.assertEqual(row["usage"]["prefix"], "inherited")
+            self.assertEqual(row["usage"]["tool_events"][0]["type"], "commandExecution")
+            self.assertEqual(run.status()["settled_usage"]["cc"], 55)
+            self.assertEqual(run.reserved(), 512 + 4 * 1024)
+            self.assertEqual(run.fork("study", "Read fixture", tools=True), row)
+            with self.assertRaises(WorkflowError):
+                run.fork("study", "Read fixture")
+            with self.assertRaises(WorkflowError):
+                run.fork("study", "Read fixture", tools=True, max_requests=3)
+            with self.assertRaises(WorkflowError):
+                run.fork("new", "test", max_requests=4)
+            self.assertEqual(len(self.trace), 1)
+
+    def test_lookahead_tools_preflight_and_receipt_cap(self):
+        with open_run(self.state, Limits(tokens=11999)) as run:
+            with self.assertRaises(WorkflowError):
+                ahead(run, "count", "Inspect", tools=True)
+            self.assertFalse(self.trace.rows)
+            run.prepare("hello")
+            with self.assertRaisesRegex(WorkflowError, "settled"):
+                run.fork("count", "Inspect", tools=True, max_requests=1)
 
     def test_writer_exclusion_and_state_protection(self):
         with open_run(self.state):

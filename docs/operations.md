@@ -10,9 +10,11 @@ Only use `/tree pcc anchor` when every client that opens the graph may consult t
 
 ## Budget and recovery
 
-The default budget is 12 forks and 16,384 reserved output tokens. Set `--branches`, `--tokens` and `--chunk` when creating a graph with Workflows. A standalone base reserves one chunk, by default 512 tokens. A pinned chat base reserves zero. A look-ahead reserves 3 × 3,072 by default. The CLI `ahead --max-tokens` sets the allowance for each step. Reservations bound output across the graph. CC also depends on model, new input, reuse and generated tokens.
+The default budget is 12 forks and 16,384 reserved output tokens. Set `--branches`, `--tokens` and `--chunk` when creating a graph with Workflows. A standalone base reserves one chunk, by default 512 tokens. A pinned chat base reserves zero. A text look-ahead reserves 3 × 3,072 by default. Reservations bound output across the graph. CC also depends on model, new input, reuse and generated tokens.
 
-One writer can extend a graph at a time. Status and graph reads can inspect committed results during generation. A name binds the complete request including its parent, evidence, images and output allowance. Identical requests return the saved answer. New inputs need a new name.
+In a graph question, `--tools` enables the read-only sandbox for one turn or all three steps of `--ahead`. Each such turn reserves four model requests of 1,024 output tokens each by default. The three-step total is 12,288. Specify `--max-requests` per turn and `--max-tokens` per request in chat or on `workflows fork` and `workflows ahead`. Leave at least two requests for a tool call and a reply. If a turn reaches `request_limit`, the tool may already have run. Check its receipt before starting another branch.
+
+One writer can extend a graph at a time. Status and graph reads can inspect committed results during generation. A name binds the complete request including its parent, evidence, images, tool mode, working directory for inspection and output allowance. Identical requests return the saved answer even if files have changed. New inputs need a new name.
 
 ```bash
 workflows status --graph design
@@ -20,13 +22,19 @@ workflows status --graph design review-critique
 workflows resume --graph design review-critique
 ```
 
-Qcodex waits for the host to commit the new thread ID before generation. When both IDs are available, recovery reads the existing turn and checks its receipt. The host does not resubmit a paid turn. If a start acknowledgement was lost, inspect the thread manually before choosing a new name. Before dispatch, an unstarted request can still start on resume. For an unstarted image request, repeat the original command with its files.
+Qcodex waits for the host to commit the new thread ID before generation. When both IDs are available, recovery reads the existing turn and checks its receipt. The host does not resubmit a paid turn. If a start acknowledgement was lost, inspect the thread manually before choosing a new name. Before dispatch, an unstarted text request can still start on resume. For an unstarted image or tool request, repeat the original command from the same directory with its files and options.
 
 Failed turns with settled usage show the charge. An output limit includes any thinking tokens. Use a fresh name with a larger allowance if needed. A failed node cannot be a parent or evidence. Plans skip dependent turns and can finish independent siblings. The host allows 1,200 seconds per helper exchange. MCP allows 1,800 seconds per tool call. Split long plans into separate calls to keep them within the deadline.
 
+An unavailable worker can return HTTP 503 with zero completions. When Qcodex has a terminal failure and the API has settled the turn, Workflows records `worker_unavailable` and the actual charge. Use `workflows resume` on a pending turn to retrieve its receipt. Check worker availability before choosing a new name. The graph stays on its original model.
+
 ## Understand receipts
 
-`workflows status` includes the model, reserved output and settled totals. Each paid turn reports CC, accepted output, newly evaluated input, resident, RAM and disk tokens. Reuse divides the sum of those three cache counts by all measured input. A new fork can have zero cache hits. In particular, a read-only fork can have a different prefix from a full interactive chat. The parent chat's earlier bill and separately metered advisor requests are outside the graph total.
+`workflows status` includes the model, reserved output and settled totals. Each paid turn reports CC, accepted output, newly evaluated input, resident, RAM and disk tokens. Reuse divides the sum of those three cache counts by all measured input, including follow-up requests after tools. Tool events show the kind and status. The parent chat's earlier bill and separately metered advisor requests are outside the graph total.
+
+Qcodex saves each turn's model, ordered tool declarations and reasoning effort under `pcc-prefix-v1` in its private Codex home. Keep this directory with the saved threads. The native router enforces tool access independently. A text turn cannot run the tools in those declarations. An inspection turn can use available built-in file and image readers and sandboxed shell commands. Tool results can enter the model context and the local thread history.
+
+`usage.prefix` describes how Qcodex prepared a request. An `inherited` turn used the recorded parent definitions. A `legacy` turn had no matching file. Complete a fresh chat turn in the updated launcher and anchor it in a new graph for recorded definitions. A recovered receipt may show `unknown`. Check `usage.reuse_percent` for measured hits. A cold cache, eviction or a different rendered prompt can still cause a miss.
 
 Use the original Qcodex turn and thread IDs for an ordinary chat receipt, including turns outside a goal.
 
@@ -42,7 +50,7 @@ Full filesystem access alone does not establish that a particular shell command 
 
 ## Qcodex desktop builds
 
-Keep Qcodex release production in [the catalog integration branch](https://github.com/CC-David-CC/codex/tree/workflows/catalog-receipts). Its [Ubuntu and Windows 11 instructions](https://github.com/CC-David-CC/codex/blob/950dc3aac082d13528b1b8e2eca868e3c02e425a/README.md#build-qcodex-in-ubuntu) cover prerequisites. The Linux and WSL 2 path uses a paired launcher and native runtime. Native Windows packaging remains open. Workflows uses POSIX file locks.
+Keep Qcodex release production in [the catalog integration branch](https://github.com/CC-David-CC/codex/tree/workflows/catalog-receipts). Its [Ubuntu and Windows 11 instructions](https://github.com/CC-David-CC/codex/blob/a58f7f5575d8625346ca471badb408fa64697bc6/README.md#build-qcodex-in-ubuntu) cover prerequisites. The Linux and WSL 2 path uses a paired launcher and native runtime. Native Windows packaging remains open. Workflows uses POSIX file locks.
 
 `workflows-client` checks and selects trusted releases for future Workflows launches only. It leaves the installed Qcodex shortcuts, existing processes, credentials and Codex settings in place. The default follows `qcodex` on PATH. Use the Linux filesystem for builds and state under WSL.
 

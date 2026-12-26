@@ -66,6 +66,17 @@ def parser():
             cmd.add_argument(
                 "--chunk", type=int, help="Output allowance for the base acknowledgement, default 512"
             )
+        if name in ("fork", "ahead"):
+            cmd.add_argument(
+                "--tools",
+                action="store_true",
+                help="Enable local inspection and shell checks in the current directory under the read-only sandbox",
+            )
+            cmd.add_argument(
+                "--max-requests",
+                type=int,
+                help="Number of model calls per tool-enabled turn, default 4",
+            )
         if name in ("codex", "serve"):
             if name == "codex":
                 cmd.add_argument(
@@ -103,7 +114,9 @@ def parser():
             cmd.add_argument("name")
             cmd.add_argument("prompt")
             cmd.add_argument("--from", dest="source", default="base")
-            cmd.add_argument("--max-tokens", type=int, default=3072)
+            cmd.add_argument(
+                "--max-tokens", type=int, help="Output per request, default 3,072 or 1,024 with --tools"
+            )
         elif name == "gallery":
             cmd.add_argument("paths", nargs="+", type=Path)
             cmd.add_argument("--context", help="Shared context for a new gallery")
@@ -236,11 +249,21 @@ def run(args):
                 args.max_tokens,
                 selected(args.evidence, args.quote),
                 images=originals(args.image, session),
+                tools=args.tools,
+                max_requests=args.max_requests,
             )
         if cmd == "ahead":
             from .ahead import ahead
 
-            return ahead(session, args.name, args.prompt, args.source, max_tokens=args.max_tokens)
+            return ahead(
+                session,
+                args.name,
+                args.prompt,
+                args.source,
+                max_tokens=args.max_tokens,
+                tools=args.tools,
+                max_requests=args.max_requests,
+            )
         if cmd == "gallery":
             return gallery(
                 session,

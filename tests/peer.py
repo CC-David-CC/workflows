@@ -51,7 +51,13 @@ def serve(root):
         return
     assert action == "run"
     thread, turn = str(uuid4()), str(uuid4())
-    send("ready", thread=thread, model=model)
+    send(
+        "ready",
+        thread=thread,
+        model=model,
+        access="read" if request.get("tools") else "text",
+        prefix="inherited" if request["parent"] else "base",
+    )
     assert sys.stdin.readline().strip() == thread
     prompt = request["prompt"]
     images = [hashlib.sha256(Path(i).read_bytes()).hexdigest() for i in request["images"]]
@@ -86,11 +92,22 @@ def serve(root):
         accepted=1,
     )
     row = dict(text=answer, usage=usage, depth=depth)
+    if request.get("tools"):
+        usage.update(requests=2, completed=2, accepted=2, cc=35)
+        row.update(tools=[{"type": "commandExecution", "status": "completed"}])
+        if prompt == "Read fixture":
+            row["text"] = Path("fixture.txt").read_text()
     if prompt == "exhaust":
         usage["accepted"] = request["max_tokens"]
         row.update(text=None, failed="output_limit")
+    if prompt in ("reject", "reject and drop", "premature", "pending"):
+        usage.update(cc=0, completed=0, resident=0, evaluated=0, accepted=0, pending=0)
+        if prompt != "premature":
+            row.update(text=None, failed="worker_unavailable")
+        if prompt == "pending":
+            usage["pending"] = 1
     (root / thread).write_text(json.dumps(row))
-    if prompt == "drop completion":
+    if prompt in ("drop completion", "reject and drop"):
         return
     if prompt == "mismatch":
         usage["turn"] = str(uuid4())

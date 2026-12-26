@@ -4,7 +4,11 @@ from .plan import Fork, Plan
 from .runtime import WorkflowError, check_name, check_text
 
 
-def ahead(run, name, prompt, source="base", evidence=(), max_tokens=3072):
+def ahead(
+    run, name, prompt, source="base", evidence=(), max_tokens=None, *, tools=False, max_requests=None
+):
+    if max_tokens is None:
+        max_tokens = 1024 if tools else 3072
     check_name(name)
     check_text(prompt)
     check_name(source)
@@ -43,4 +47,4 @@ def ahead(run, name, prompt, source="base", evidence=(), max_tokens=3072):
             ),
         ],
     )
-    return plan.execute(run)
+    return plan.execute(run, tools=tools, max_requests=max_requests)

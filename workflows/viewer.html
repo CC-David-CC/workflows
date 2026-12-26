@@ -107,6 +107,11 @@ function show(key){
  for(const [name,pos] of positions)pos.b.setAttribute("aria-pressed",String(key===name));
  positions.get(key).b.scrollIntoView({block:"nearest",inline:"nearest"});
  $("title").textContent=key;$("status").textContent=current.status+(current.anchored?" · anchored chat":"")+(current.error?" · "+current.error:"")+(current.usage?" · "+current.usage.cc.toLocaleString()+" CC · "+current.usage.reuse_percent+"% reuse · "+current.usage.accepted.toLocaleString()+" generated":"");
+ if(current.tools){
+  const calls=current.usage?.tool_events||[];
+  $("status").textContent+=" · read-only tools · "+(current.usage?.requests??0)+"/"+current.max_requests+" model requests";
+  for(const call of calls)$("status").textContent+=" · "+call.type+" ("+call.status+")";
+ }
  $("kind").textContent=key==="base"?"Shared context":current.status==="evidence"?"Saved finding":"Question";
  $("prompt").textContent=current.context||current.prompt||(current.anchored?"Pinned Qcodex turn "+current.head.turn:"");
  $("answer").textContent=current.text||"";

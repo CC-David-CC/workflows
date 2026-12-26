@@ -10,7 +10,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from .desktop import LAUNCHERS, WORKFLOW_LAUNCHER, digest
+from .desktop import LAUNCHERS, PREFIX_LAUNCHER, WORKFLOW_LAUNCHER, digest
 
 
 def location():
@@ -34,7 +34,10 @@ def check(folder):
         raise ValueError("Expected a paired executable launcher/qcodex.py and runtime/bin/codex.")
     if digest(launcher) not in LAUNCHERS:
         raise ValueError("Untested launcher. Check the desktop helper protocol before activation.")
-    if digest(launcher) == WORKFLOW_LAUNCHER and not launcher.with_name("workflow_turn.py").is_file():
+    if (
+        digest(launcher) in (PREFIX_LAUNCHER, WORKFLOW_LAUNCHER)
+        and not launcher.with_name("workflow_turn.py").is_file()
+    ):
         raise ValueError("Incomplete release. Missing workflow_turn.py")
     for filename in (
         "fleet_ui.py",

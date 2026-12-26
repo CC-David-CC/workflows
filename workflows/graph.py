@@ -97,6 +97,8 @@ def graph(run, name=None, *, details=False):
         req = run.inputs(run.jobs[key])
         parent = req["source"]
         node = {k: answer[k] for k in ("name", "status", "consumed_tokens", "max_tokens")}
+        if answer.get("tools"):
+            node.update(tools=True, max_requests=answer["max_requests"])
         if "error" in answer:
             node["error"] = answer["error"]
         if answer["image_ids"]:

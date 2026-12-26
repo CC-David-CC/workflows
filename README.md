@@ -4,7 +4,7 @@ One agent can explore several answers, follow an idea for multiple turns, and br
 
 ## Start in Qcodex
 
-Use Linux or WSL 2 with Python 3.11+, uv and a paired [Qcodex release with workflow support](https://github.com/CC-David-CC/codex/tree/950dc3aac082d13528b1b8e2eca868e3c02e425a/qcodex). Set up the WebOS account in Qcodex. Run these commands in this checkout.
+Use Linux or WSL 2 with Python 3.11+, uv and a paired [Qcodex release with workflow support](https://github.com/CC-David-CC/codex/tree/a58f7f5575d8625346ca471badb408fa64697bc6/qcodex). Set up the WebOS account in Qcodex. Run these commands in this checkout.
 
 ```bash
 uv sync --locked
@@ -31,7 +31,7 @@ The anchor pins the latest completed turn. Future forks of this graph can read t
 2. `review-critique` forks the proposal and checks it.
 3. `review` returns to the pinned turn with both answers as evidence.
 
-The original chat stays at its prior point. You can follow a child as far as your budget allows. Each new node has one context parent and optional evidence from other nodes. The model may use the tools on its own. The explicit `--ahead` command runs all three steps without waiting for the model to choose a tool.
+The original chat stays at its prior point. You can follow a child as far as your budget allows. Each new node has one context parent and optional evidence from other nodes. The explicit `--ahead` command runs all three steps without waiting for the model to choose a tool.
 
 To start a separate graph with a curated context, use `/btw --on pcc --base FACTS` in a fresh graph. This costs one acknowledgement turn. With no anchor or explicit facts, a graph question creates a neutral base the same way.
 
@@ -42,11 +42,27 @@ To start a separate graph with a curated context, use `/btw --on pcc --base FACT
 | `/btw QUESTION` or `/side QUESTION` | Ask a lightweight side question with inherited context and the usual side-chat restrictions. |
 | `/fork` | Open a full working chat with its own agent loop and normal tool permissions. |
 | `/btw --on pcc --from review --as deeper QUESTION` | Save a read-only inference turn under `deeper`. |
+| `/btw --on pcc --tools --as inspect Read README.md and quote the build command.` | Give this branch read-only file and shell access. |
+| `/btw --on pcc --tools --ahead --as audit Verify the build instructions.` | Allow inspection during the proposal, critique and revision. |
 | `/tree pcc` | Inspect the graph, receipts and available follow-ups. |
 | `/tree pcc save finding "exact quote"` | Save a verbatim passage from this chat's latest completed answer. Omit the quote to save the entire answer. |
 | `/tree pcc finding` | Read the stored text exactly, without generation. |
 
 `/aside` is unavailable in this build. To save an answer from a full `/fork`, run the save command there. A saved finding is evidence. A completed graph turn can also be a context parent. Plain side questions do not automatically populate the graph.
+
+### Keep the prefix when tool access changes
+
+Qcodex forks a saved thread locally and sends the request to the WebOS Responses API. PCC checks the prefix and reports actual cache hits. The paired runtime preserves the parent turn's tool definitions and reasoning effort on both text and inspection branches. Launch the updated Qcodex pair and complete a fresh turn before anchoring a new graph. Older turns can lack the recorded definitions.
+
+Only an explicit `--tools` enables inspection. Local tools run under the read-only sandbox. Commands and file contents may reach your model. Each new branch defaults to text again. The host controls this permission in the chat or CLI. MCP callers cannot enable it. Use a fresh name to inspect files again after a change.
+
+For the same workflow in a shell, start from a freshly anchored graph called `design`. See [live examples](docs/roadmap.md#live-prefix-check) for measured reuse.
+
+```bash
+workflows fork --graph design --tools --max-requests 3 inspect "Read README.md. Quote the build command."
+workflows fork --graph design --from inspect explain "Explain that command."
+workflows ahead --graph design --tools --max-requests 2 audit "Check how the build works."
+```
 
 ## Bring evidence back
 

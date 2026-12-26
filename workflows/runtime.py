@@ -44,6 +44,16 @@ class WriterBusy(WorkflowError):
     pass
 
 
+def request_count(tools, max_requests):
+    if type(tools) is not bool:
+        raise WorkflowError("Choose whether to enable local inspection.")
+    if max_requests is None:
+        return 4 if tools else 1
+    if type(max_requests) is not int or max_requests < 1 or (not tools and max_requests != 1):
+        raise WorkflowError("Only tool-enabled forks may reserve multiple model requests.")
+    return max_requests
+
+
 def image_ids(images, policy):
     from .images import image_ids as ids
 
@@ -182,9 +192,9 @@ class Run:
         return 0 if self._node("base") else self.limits.chunk
 
     def reserved(self):
-        return sum(self.inputs(n)["max_tokens"] for n in self.jobs) + (
-            self.inputs("base")["max_tokens"] if self._node("base") else 0
-        )
+        return sum(
+            req["max_tokens"] * req.get("max_requests", 1) for req in map(self.inputs, self.jobs)
+        ) + (self.inputs("base")["max_tokens"] if self._node("base") else 0)
 
     def anchor(self, thread, turn, model):
         """Pin a host-selected Qcodex boundary without recording or charging its history."""
@@ -242,7 +252,18 @@ class Run:
     def parent(self, source):
         return self.result(source)["head"]
 
-    def fork(self, name, prompt, source="base", max_tokens=1024, evidence=(), *, images=()):
+    def fork(
+        self,
+        name,
+        prompt,
+        source="base",
+        max_tokens=1024,
+        evidence=(),
+        *,
+        images=(),
+        tools=False,
+        max_requests=None,
+    ):
         from .graph import normalize, with_evidence
 
         check_name(name)
@@ -263,20 +284,23 @@ class Run:
             content=content,
             image_ids=image_ids(images, self.image_policy() if images else None),
         )
+        capacity = request_count(tools, max_requests)
+        if tools:
+            req.update(tool_workspace=str(Path.cwd()), max_requests=capacity)
         if name in self.jobs:
             if self.inputs(self.jobs[name]) != req:
                 raise WorkflowError("That name is bound to different inputs.")
         else:
             if (
                 len(self.jobs) >= self.limits.branches
-                or self.reserved() + max_tokens > self.limits.tokens
+                or self.reserved() + capacity * max_tokens > self.limits.tokens
             ):
                 raise WorkflowError("Session branch or token budget exceeded.")
             self._insert(name, req)
-        self._drive(self.jobs[name], images)
+        self._drive(self.jobs[name], images, tools=tools)
         return self.describe(name, include_text=True)
 
-    def _drive(self, name, images=()):
+    def _drive(self, name, images=(), *, tools=False):
         from .live import exchange, reference, verify
 
         row = self._node(name)
@@ -290,12 +314,16 @@ class Run:
         model = self.profile["model"]
         parent = req.get("head")
         limit = req["max_tokens"]
-        payload = dict(model=model, max_tokens=limit)
+        capacity = req.get("max_requests", 1)
+        workspace = req.get("tool_workspace")
+        payload = dict(model=model, max_tokens=limit, max_requests=capacity, tools=bool(workspace))
 
         def ready(event):
             thread = str(UUID(event["thread"]))
             if event["model"] != model or parent and thread == parent["thread"]:
                 raise WorkflowError("Qcodex did not open a distinct branch on the selected model.")
+            if workspace and event.get("access") != "read":
+                raise WorkflowError("The paired Qcodex release does not support tool-enabled forks.")
             # Only once SQLite commits this binding may the helper issue turn/start.
             updated = self.db.execute(
                 "UPDATE nodes SET thread=? WHERE name=? AND thread IS NULL", (thread, name)
@@ -323,6 +351,10 @@ class Run:
                 exchange(self.state, payload, ready, started, data_home=self.get("data_home"))
             )
         else:
+            if workspace and not tools:
+                raise WorkflowError(
+                    "Repeat the original --tools request from its project to start this branch."
+                )
             if image_ids(images, self.image_policy() if images else None) != req["image_ids"]:
                 raise WorkflowError("Supply the original images again to start this operation.")
             prompt = (
@@ -342,10 +374,17 @@ class Run:
                     paths.append(str(path))
                 payload.update(action="run", parent=parent, prompt=prompt, images=paths)
                 reply = asyncio.run(
-                    exchange(self.state, payload, ready, started, data_home=self.get("data_home"))
+                    exchange(
+                        self.state,
+                        payload,
+                        ready,
+                        started,
+                        data_home=self.get("data_home"),
+                        workspace=workspace,
+                    )
                 )
         row = self._node(name)
-        record = verify(reply, reference(row["thread"], row["turn"]), model, limit)
+        record = verify(reply, reference(row["thread"], row["turn"]), model, limit, capacity)
         self.db.execute(
             "UPDATE nodes SET result=? WHERE name=? AND result IS NULL", (json.dumps(record), name)
         )
@@ -390,6 +429,8 @@ class Run:
             max_tokens=req["max_tokens"],
             consumed_tokens=0,
         )
+        if req.get("tool_workspace"):
+            summary.update(tools=True, max_requests=req["max_requests"])
         if row["result"]:
             item = self._record(name)
             summary.update(

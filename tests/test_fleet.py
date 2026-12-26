@@ -52,6 +52,19 @@ class FleetTests(unittest.TestCase):
             self.send("btw", "--on pcc --quote origin invalid quote")
         self.assertEqual(arguments("don't change   spacing")["prompt"], "don't change   spacing")
 
+    def test_tool_lookahead_from_chat_with_explicit_limits(self):
+        for args in ("--max-requests 2", "--tools --max-requests 0", "--max-tokens 20000"):
+            with self.assertRaises(WorkflowError):
+                self.send("btw", "--on pcc " + args + " Invalid")
+        self.assertFalse(self.trace.rows)
+        ask = "--on pcc --tools --as review --max-requests 2 --ahead --max-tokens 300 Check."
+        reply = self.send("btw", ask)
+        self.assertIn("base → review · complete", reply["body"])
+        self.assertEqual(reply["body"].count("2 requests"), 3)
+        self.assertEqual(self.send("btw", ask), reply)
+        self.assertEqual(len(self.trace.rows), 4)
+        self.assertNotEqual(arguments("Check.")["name"], arguments("--tools Check.")["name"])
+
     def test_default_launch_and_strict_mode(self):
         with (
             patch("workflows.__main__.launch") as launch,
