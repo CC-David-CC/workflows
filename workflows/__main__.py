@@ -1,6 +1,7 @@
 """Run a graph, expose tools over stdio, or launch Qcodex (the default) or Codex."""
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -15,15 +16,20 @@ from .launch import launch
 from .plan import Plan
 from .runtime import Limits, WorkflowError, open_run
 
-EXISTING = {"status", "resume", "graph", "fork"}
+EXISTING = {"branches", "goal", "goal-trace", "status", "resume", "graph", "fork"}
 
 
 def parser():
     root = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = root.add_subparsers(dest="command", required=True)
+    from .branch_cli import flags
+
+    flags(commands)
     for name, help_text in {
         "codex": "Launch Codex with native PCC tools and a Qcodex advisor",
         "qcodex": "Launch Qcodex with native PCC tools",
+        "goal-trace": "Export numbered goal steps with no prompts or responses",
+        "goal": "Run a bounded Qcodex goal and hand back the evidence",
         "run": "Execute a JSON plan using Qcodex forks",
         "prepare": "Create one shared PCC context with optional images",
         "fork": "Continue a node or bring selected evidence back to an earlier point",
@@ -66,17 +72,17 @@ def parser():
             cmd.add_argument(
                 "--chunk", type=int, help="Output allowance for the base acknowledgement, default 512"
             )
-        if name in ("fork", "ahead", "codex", "qcodex", "serve"):
+        if name in ("fork", "ahead", "goal", "codex", "qcodex", "serve"):
             cmd.add_argument(
                 "--tools",
                 action="store_true",
                 help=(
                     "Enable local inspection and shell checks under the read-only sandbox"
-                    if name in ("fork", "ahead")
+                    if name in ("fork", "ahead", "goal")
                     else "Let MCP forks request read-only shell and file access from this directory"
                 ),
             )
-        if name in ("fork", "ahead"):
+        if name in ("fork", "ahead", "goal"):
             cmd.add_argument(
                 "--max-requests",
                 type=int,
@@ -93,10 +99,14 @@ def parser():
                     "--no-qcodex",
                     action="store_false",
                     dest="with_qcodex",
-                    help="Omit the optional Qcodex advisor",
+                    help="Omit Qcodex advisor and bounded goal tools",
                 )
             else:
-                cmd.add_argument("--with-qcodex", action="store_true", help="Allow one Qcodex turn")
+                cmd.add_argument(
+                    "--with-qcodex",
+                    action="store_true",
+                    help="Offer advisor and bounded Qcodex goal tools",
+                )
             cmd.add_argument("--qcodex-model", help="Qcodex model for the advisor")
         if name in ("prepare", "run", "codex", "qcodex", "fork"):
             cmd.add_argument(
@@ -115,6 +125,15 @@ def parser():
             cmd.add_argument("args", nargs=argparse.REMAINDER, help="Pass client arguments after --")
         elif name == "run":
             cmd.add_argument("plan", type=Path)
+        elif name == "goal-trace":
+            cmd.add_argument("--name", required=True)
+        elif name == "goal":
+            cmd.add_argument("goal")
+            cmd.add_argument("--name", required=True)
+            cmd.add_argument("--steps", type=int, required=True)
+            cmd.add_argument("--seconds", type=int, default=600)
+            cmd.add_argument("--source", default="base")
+            cmd.add_argument("--max-tokens", type=int, default=512)
         elif name == "ahead":
             cmd.add_argument("name")
             cmd.add_argument("prompt")
@@ -187,6 +206,15 @@ def run(args):
     exists = (state / "graph.sqlite3").is_file()
     if cmd in EXISTING and not exists:
         raise WorkflowError("No graph in the specified state directory.")
+    if cmd == "goal-trace":
+        from .objective import trajectory
+
+        with open_run(state, offline=True) as session:
+            return trajectory(session, args.name)
+    if cmd == "branches":
+        from .branch_cli import branch_main
+
+        return branch_main(state, args)
     if cmd in ("graph", "status"):
         with open_run(state, offline=True) as session:
             if cmd == "status":
@@ -257,6 +285,22 @@ def run(args):
                 images=originals(args.image, session),
                 tools=args.tools,
                 max_requests=args.max_requests,
+            )
+        if cmd == "goal":
+            from .objective import pursue
+
+            return asyncio.run(
+                pursue(
+                    session,
+                    args.name,
+                    args.goal,
+                    args.steps,
+                    source=args.source,
+                    tools=args.tools,
+                    max_requests=args.max_requests,
+                    max_tokens=args.max_tokens,
+                    seconds=args.seconds,
+                )
             )
         if cmd == "ahead":
             from .ahead import ahead

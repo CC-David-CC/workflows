@@ -25,7 +25,7 @@ class Limits:
     chunk: int = 512
 
     def __post_init__(self):
-        for value, maximum in ((self.branches, 64), (self.tokens, 1048576), (self.chunk, 4096)):
+        for value, maximum in ((self.branches, 1048576), (self.tokens, 1048576), (self.chunk, 4096)):
             if type(value) is not int or not 1 <= value <= maximum:
                 raise WorkflowError(f"Expected a positive integer up to {maximum}.")
 
@@ -114,6 +114,7 @@ class Run:
         if limits and self.limits != limits:
             raise WorkflowError("The saved graph has different limits.")
         self.profile = saved["profile"] if saved else {"backend": "qcodex"}
+        self._reserved = None
         self._info = None
         self.jobs = {
             row["name"]: row["name"]
@@ -131,7 +132,15 @@ class Run:
     def remember(self, key, value):
         self.db.execute("INSERT INTO settings VALUES (?,?)", (key, json.dumps(value)))
 
+    def _check_branch_name(self, name):
+        if (
+            self.get("branch_config_v1")
+            and self.db.execute("SELECT 1 FROM branch_v1 WHERE id=?", (name,)).fetchone()
+        ):
+            raise WorkflowError("An isolated branch already uses this name.")
+
     def save_finding(self, name, thread, turn, text):
+        self._check_branch_name(name)
         check_name(name)
         check_text(text)
         item = dict(
@@ -152,7 +161,10 @@ class Run:
     def _insert(self, name, req):
         if self.offline:
             raise WorkflowError("Cannot generate offline.")
+        self._check_branch_name(name)
         self.db.execute("INSERT INTO nodes (name,request) VALUES (?,?)", (name, json.dumps(req)))
+        if self._reserved is not None:
+            self._reserved += req["max_tokens"] * req.get("max_requests", 1)
         if name != "base":
             self.jobs[name] = name
 
@@ -192,9 +204,14 @@ class Run:
         return 0 if self._node("base") else self.limits.chunk
 
     def reserved(self):
-        return sum(
-            req["max_tokens"] * req.get("max_requests", 1) for req in map(self.inputs, self.jobs)
-        ) + (self.inputs("base")["max_tokens"] if self._node("base") else 0)
+        # Requests are append-only under the run's exclusive writer. Long goals check
+        # this budget on every step, and every new process rebuilds it from the journal.
+        if self._reserved is None:
+            self._reserved = sum(
+                req["max_tokens"] * req.get("max_requests", 1)
+                for req in (json.loads(row[0]) for row in self.db.execute("SELECT request FROM nodes"))
+            )
+        return self._reserved
 
     def anchor(self, thread, turn, model):
         """Pin a host-selected Qcodex boundary without recording or charging its history."""
@@ -264,6 +281,32 @@ class Run:
         tools=False,
         max_requests=None,
     ):
+        self._admit_fork(
+            name,
+            prompt,
+            source,
+            max_tokens,
+            evidence,
+            images=images,
+            tools=tools,
+            max_requests=max_requests,
+        )
+        self._drive(name, images, tools=tools)
+        return self.describe(name, include_text=True)
+
+    def _admit_fork(
+        self,
+        name,
+        prompt,
+        source="base",
+        max_tokens=1024,
+        evidence=(),
+        *,
+        images=(),
+        tools=False,
+        max_requests=None,
+        objective=None,
+    ):
         from .graph import normalize, with_evidence
 
         check_name(name)
@@ -284,6 +327,8 @@ class Run:
             content=content,
             image_ids=image_ids(images, self.image_policy() if images else None),
         )
+        if objective:
+            req["objective"] = objective
         capacity = request_count(tools, max_requests)
         if tools:
             req.update(tool_workspace=str(Path.cwd()), max_requests=capacity)
@@ -297,10 +342,11 @@ class Run:
             ):
                 raise WorkflowError("Session branch or token budget exceeded.")
             self._insert(name, req)
-        self._drive(self.jobs[name], images, tools=tools)
-        return self.describe(name, include_text=True)
 
     def _drive(self, name, images=(), *, tools=False):
+        asyncio.run(self._drive_async(name, images, tools=tools))
+
+    async def _drive_async(self, name, images=(), *, tools=False, objective=None):
         from .live import exchange, reference, verify
 
         row = self._node(name)
@@ -347,10 +393,10 @@ class Run:
                     "Lost the start acknowledgement. This request will not be resubmitted."
                 )
             payload.update(action="read", thread=row["thread"], turn=row["turn"])
-            reply = asyncio.run(
-                exchange(self.state, payload, ready, started, data_home=self.get("data_home"))
-            )
+            reply = await exchange(self.state, payload, ready, started, data_home=self.get("data_home"))
         else:
+            if req.get("objective") != objective:
+                raise WorkflowError("Resume this unstarted step through its bounded goal.")
             if workspace and not tools:
                 raise WorkflowError(
                     "Repeat the original --tools request from its project to start this branch."
@@ -373,15 +419,13 @@ class Run:
                         path.write_bytes(raw)
                     paths.append(str(path))
                 payload.update(action="run", parent=parent, prompt=prompt, images=paths)
-                reply = asyncio.run(
-                    exchange(
-                        self.state,
-                        payload,
-                        ready,
-                        started,
-                        data_home=self.get("data_home"),
-                        workspace=workspace,
-                    )
+                reply = await exchange(
+                    self.state,
+                    payload,
+                    ready,
+                    started,
+                    data_home=self.get("data_home"),
+                    workspace=workspace,
                 )
         row = self._node(name)
         record = verify(reply, reference(row["thread"], row["turn"]), model, limit, capacity)

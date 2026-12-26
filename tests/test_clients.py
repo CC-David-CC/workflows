@@ -9,7 +9,7 @@ import tempfile
 import threading
 import tomllib
 import unittest
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -202,7 +202,7 @@ class ClientTests(unittest.TestCase):
 
 
 @contextmanager
-def responses(calls, *, provider_name="Offline", model="fixture"):
+def responses(calls, *, provider_name="Offline", model="fixture", scripted=None):
     """Drive installed clients with scripted Responses events on a private loopback port."""
     requests = []
 
@@ -215,7 +215,9 @@ def responses(calls, *, provider_name="Offline", model="fixture"):
             n = len(requests)
             requests.append(request)
             rid = f"resp_{n}"
-            if n < len(calls):
+            if scripted:
+                item = scripted(n)
+            elif n < len(calls):
                 tool, args = calls[n]
                 item = dict(
                     type="function_call",
@@ -390,6 +392,129 @@ class BinaryTests(unittest.TestCase):
             self.assertNotIn(self.env["QCODEX_LAUNCHER_BIN"], json.dumps(requests))
             self.assertEqual(len(self.trace), 1, result.stdout)
             self.assertIn("consumed_tokens", json.dumps(requests[-1]["input"]))
+
+    @unittest.skipUnless(os.environ.get("CODEX_BIN"), "Set CODEX_BIN to test the Codex runtime")
+    def test_codex_receives_local_goal_handoff(self):
+        self._goal_handoff()
+        self.assertEqual(len(self.trace), 2)
+
+    @unittest.skipUnless(
+        all(os.environ.get(k) for k in ("CODEX_BIN", "QCODEX_BIN", "QCODEX_SOURCE")),
+        "Set both binaries and the paired QCODEX_SOURCE launcher directory",
+    )
+    def test_codex_to_native_qcodex_goal_with_real_file_read(self):
+        count = self.home / "count"
+        count.write_text("0")
+        (self.home / "sample.txt").write_text("LOCAL-EVIDENCE-413")
+
+        def reply(i):
+            count.write_text(str(i + 1))
+            if i == 1:
+                return dict(
+                    type="function_call",
+                    id="fc_1",
+                    name="exec_command",
+                    call_id="call_1",
+                    arguments=json.dumps({"cmd": "cat sample.txt && printf changed > forbidden.txt"}),
+                )
+            content = (
+                "READY"
+                if i == 0
+                else json.dumps(
+                    dict(
+                        decision="continue" if i == 2 else "done",
+                        result="Review complete",
+                        evidence=["Fixture confirmed"],
+                    )
+                )
+            )
+            return dict(
+                type="message",
+                role="assistant",
+                id=f"msg_{i}",
+                content=[dict(type="output_text", text=content)],
+            )
+
+        with responses([], scripted=reply) as (requests, provider):
+            port = (
+                tomllib.loads(provider[3])["model_providers"]["offline"]["base_url"]
+                .split(":")[-1]
+                .split("/")[0]
+            )
+            source = os.environ["QCODEX_SOURCE"]
+            binary = os.environ["QCODEX_BIN"]
+            helper = self.home / "local-peer"
+            helper.write_text(
+                f"#!{sys.executable} -I\n"
+                + Path(__file__).with_name("paired_goal.py").read_text()
+                + f"\nmain({source!r},{binary!r},{int(port)},{str(count)!r})\n"
+            )
+            helper.chmod(0o700)
+            self.env.update(QCODEX_LAUNCHER_BIN=str(helper), QCODEX_WORKFLOW_MODEL="qwen4-llm-49-gpu")
+            with chdir(self.home):
+                self._goal_handoff()
+            self.assertEqual(len(requests), 4)
+            self.assertIn("LOCAL-EVIDENCE-413", json.dumps(requests[2]["input"]))
+            self.assertIn("Read-only file system", json.dumps(requests[2]["input"][-1]))
+            self.assertIn("Step 1 of 4", json.dumps(requests[3]["input"]))
+            self.assertIn("Step 2 of 4", json.dumps(requests[3]["input"]))
+            self.assertFalse((self.home / "forbidden.txt").exists())
+            with open_run(self.state, offline=True) as run:
+                self.assertEqual(run.status("goal-audit-1")["usage"]["requests"], 2)
+                self.assertEqual(run.status("goal-audit-2")["usage"]["prefix"], "inherited")
+
+    def _goal_handoff(self):
+        calls = [
+            ("pcc_prepare", {"context": "Shared"}),
+            (
+                "qcodex_goal",
+                {"name": "audit", "goal": "solve", "steps": 4, "tools": True, "max_requests": 3},
+            ),
+        ]
+        with responses(calls) as (requests, provider):
+            argv = client_args(
+                os.environ["CODEX_BIN"],
+                [
+                    "--no-daemon",
+                    *provider,
+                    "-c",
+                    'mcp_servers.workflows.tools.qcodex_goal.approval_mode="approve"',
+                    "exec",
+                    "--sandbox",
+                    "read-only",
+                    "--ignore-user-config",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--no-subagents",
+                    "--json",
+                    "-",
+                ],
+                self.state,
+                Limits(),
+                with_qcodex=True,
+                allow_tools=True,
+                allow_pcc=True,
+            )
+            result = subprocess.run(
+                argv,
+                input="Test",
+                capture_output=True,
+                env=self.env,
+                cwd=self.home,
+                timeout=45,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(requests), 3)
+            self.assertNotIn(self.env["QCODEX_LAUNCHER_BIN"], json.dumps(requests))
+            handoff = json.dumps(requests[-1]["input"])
+            for field in (
+                "goal-audit-2",
+                "steps_completed",
+                "Fixture confirmed",
+                "authorized_requests",
+            ):
+                self.assertIn(field, handoff)
 
     @unittest.skipUnless(os.environ.get("QCODEX_BIN"), "Set QCODEX_BIN to the Qcodex runtime binary")
     def test_delegated_qcodex_binary(self):

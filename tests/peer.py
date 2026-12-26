@@ -76,6 +76,29 @@ def serve(root):
         return
     send("started", thread=thread, turn=turn)
     answer = "READY" if not parent else "hi" if depth == 1 else "next"
+    if prompt.startswith("Work on this one bounded objective."):
+        task = prompt.splitlines()[1]
+        decision = {
+            "ask": "needs_approval",
+            "blocked": "blocked",
+            "resume": "done",
+            "no evidence": "done",
+            "solve": "done" if "Step 2 of " in prompt else "continue",
+        }.get(task, "continue")
+        answer = json.dumps(
+            dict(
+                decision=decision,
+                result="Local observation",
+                evidence=[] if task == "no evidence" else ["Fixture confirmed"],
+                proposed_changes=["Review this suggestion"],
+            )
+        )
+        if task == "malformed":
+            answer = "not a report"
+        if task == "receipt":
+            prompt = "drop completion"
+        if task == "failure":
+            prompt = "reject"
     if prompt == "Readout":
         answer = "First fact. Omit this private line. Last fact. Δ"
     usage = dict(

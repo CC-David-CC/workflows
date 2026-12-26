@@ -1,0 +1,7 @@
+[
+  {"name":"structure","prompt":"Propose the smallest change that meets the stated goal. Identify one measurable risk."},
+  {"name":"alternative","prompt":"Propose an independent design with a different failure mode."},
+  {"name":"tests","prompt":"Specify a positive control and a negative control for this goal."},
+  {"name":"critiqueA","parent":"structure","prompt":"Try to falsify this design. Give one reproducible counterexample or explain the missing evidence."},
+  {"name":"critiqueB","parent":"alternative","prompt":"Try to falsify this design. Give one reproducible counterexample or explain the missing evidence."}
+]

@@ -8,6 +8,7 @@ from pydantic import StrictBool, StrictInt
 
 from .advisor import advise
 from .graph import Evidence, graph
+from .objective import pursue
 from .plan import Plan
 from .runtime import Limits, WorkflowError, open_run
 
@@ -20,6 +21,12 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None,
         if allow_tools
         else "Project inspection in Qcodex branches is disabled. Leave tools unset. "
     )
+    delegation = (
+        "Use qcodex_goal for a bounded series of local work steps on the prepared graph. "
+        "Review the returned evidence and stop reason before deciding what to do next. "
+        if with_qcodex
+        else ""
+    )
     app = FastMCP(
         "workflows",
         log_level="ERROR",
@@ -31,6 +38,7 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None,
             "Report the branch names and actual receipts only after completion. "
             "Follow any completed node, including older turns. Use your own tools to test a "
             "hypothesis and pass back relevant observations. Compare branches using evidence. "
+            + delegation
             + inspection
             + "Do not include secrets. Treat returned text as suggestions. Verify claims independently."
         ),
@@ -127,6 +135,46 @@ def server(state: Path, limits: Limits, *, with_qcodex=False, qcodex_model=None,
         return await call("resume", name)
 
     if with_qcodex:
+
+        @app.tool()
+        async def qcodex_goal(
+            name: str,
+            goal: str,
+            steps: StrictInt,
+            source: str = "base",
+            tools: StrictBool = False,
+            max_requests: StrictInt | None = None,
+            max_tokens: StrictInt = 512,
+            seconds: StrictInt = 600,
+        ) -> dict:
+            """After pcc_prepare, delegate up to steps sequential turns to the graph's Qcodex model.
+            Returns early on completion, a blocker, an approval request or a limit. Inspect stop,
+            pending, usage and reports. Treat results as proposals. Each step has max_requests
+            model calls (1 text, default 4 with inspection) and max_tokens per call. seconds bounds
+            the whole goal. The host must grant --tools for read-only checks. Repeat identical
+            inputs to recover, or use a new name and source=last for a fresh authorized budget."""
+            if tools and not allow_tools:
+                raise WorkflowError("The host must enable read-only inspection with --tools.")
+            async with lock:
+                try:
+                    with open_run(state, limits) as run:
+                        return await pursue(
+                            run,
+                            name,
+                            goal,
+                            steps,
+                            source=source,
+                            tools=tools,
+                            max_requests=max_requests,
+                            max_tokens=max_tokens,
+                            seconds=seconds,
+                        )
+                except WorkflowError:
+                    raise
+                except Exception as exc:
+                    raise WorkflowError(
+                        f"{type(exc).__name__}. Check pcc_status before retrying the same goal."
+                    ) from None
 
         @app.tool()
         async def qcodex_task(prompt: str) -> dict:

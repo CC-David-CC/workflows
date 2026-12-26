@@ -90,6 +90,8 @@ The private HTML file works offline. Select a passage to draft a new fork with e
 
 ## Drive local inference from OpenAI Codex
 
+[Delegate a bounded goal, compare branches and review proposed changes](docs/branches.md)
+
 Run this in the project you want Qcodex to inspect. The launcher configures MCP only for this Codex process.
 
 ```bash
@@ -110,10 +112,11 @@ Workflows sends graph inference requests through the local Qcodex app server and
 | `pcc_graph` | Browse the context and evidence links. |
 | `pcc_status` | Retrieve saved answers, budgets and receipts. |
 | `pcc_resume` | Reconcile a pending turn by its original IDs. |
+| `qcodex_goal` | Delegate up to N steps on the graph model and return evidence, costs and a stop reason. Requires delegation enabled. |
 
-With `--tools`, Codex can pass `tools: true` to `pcc_fork` or `pcc_plan`. A plan applies the setting to every fork. Set `max_requests` alongside `tools` to adjust the default of four model requests per tool-enabled turn. Omitting `tools` keeps a turn text-only. Without the launch flag, the server rejects inspection before starting inference. The separate `--allow-pcc` flag preapproves graph calls. It cannot grant file or shell access by itself.
+With `--tools`, Codex can pass `tools: true` to `pcc_fork`, `pcc_plan` or `qcodex_goal`. A plan applies the setting to every fork. Set `max_requests` alongside `tools` to adjust the default of four model requests per tool-enabled turn. Omitting `tools` keeps a turn text-only. Without the launch flag, the server rejects inspection before starting inference. The separate `--allow-pcc` flag preapproves graph calls. It cannot grant file or shell access by itself.
 
-`--single-agent` keeps one Codex agent in control and disables the optional Qcodex advisor. Omit it for a separate `qcodex_task` tool that runs one read-only `qcodex exec` analysis per graph. That advisor can consult saved graph answers and request text forks. Its own usage is separate from graph receipts. Use `--qcodex-model` for the advisor model or `--no-qcodex` to disable only the advisor. For another MCP host, run `workflows serve --graph review` over stdio and add `--tools` for inspection or `--with-qcodex` for the advisor.
+`--single-agent` disables `qcodex_goal` and the optional Qcodex advisor. Omit it to enable both. The separate `qcodex_task` tool runs one read-only `qcodex exec` analysis per graph. That advisor can consult saved graph answers and request text forks. Its own usage is separate from graph receipts. Use `--qcodex-model` for the advisor model or `--no-qcodex` to omit both delegation tools. For another MCP host, run `workflows serve --graph review` over stdio and add `--tools` for inspection or `--with-qcodex` for delegation.
 
 OpenAI Codex retains its own provider. Only Qcodex model calls use PCC. Tool results can become part of the driving agent's conversation. Open a graph only with clients that may read its contents, especially after anchoring a private chat. File attachments, saving a local chat answer and selecting a chat anchor are host actions.
 

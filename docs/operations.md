@@ -10,7 +10,7 @@ Only use `/tree pcc anchor` when every client that opens the graph may consult t
 
 ## Budget and recovery
 
-The default budget is 12 forks and 16,384 reserved output tokens. Set `--branches`, `--tokens` and `--chunk` when creating a graph with Workflows. A standalone base reserves one chunk, by default 512 tokens. A pinned chat base reserves zero. A text look-ahead reserves 3 × 3,072 by default. Reservations bound output across the graph. CC also depends on model, new input, reuse and generated tokens.
+The default budget is 12 forks and 16,384 reserved output tokens. Set `--branches`, `--tokens` and `--chunk` when creating a graph with Workflows. A standalone base reserves one chunk, by default 512 tokens. A pinned chat base reserves zero. A text look-ahead reserves 3 × 3,072 by default. Reservations bound the output of the interactive graph, including bounded goals. The [host-only branch scheduler](branches.md) uses a separately granted cumulative budget. CC also depends on model, new input, reuse and generated tokens.
 
 In a graph question, `--tools` enables the read-only sandbox for one turn or all three steps of `--ahead`. Each such turn reserves four model requests of 1,024 output tokens each by default. The three-step total is 12,288. Specify `--max-requests` per turn and `--max-tokens` per request in chat or on `workflows fork` and `workflows ahead`. Leave at least two requests for a tool call and a reply. If a turn reaches `request_limit`, the tool may already have run. Check its receipt before starting another branch.
 
